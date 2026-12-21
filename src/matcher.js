@@ -4,18 +4,68 @@
 // cannot confidently read is reported as ambiguous, and the caller treats
 // ambiguity as a mutation.
 
-const OPAQUE = [/\$\(/, /`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
+// `$(...)` is handled structurally in tokenize(): simple quoted substitutions
+// are parsed recursively and unclear forms are marked opaque there.
+const OPAQUE = [/`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
+
+// Redirections may precede the command word (`2>&1 kubectl ...`). Match an
+// optional fd plus the operator and note whether the target is attached.
+const REDIRECTION = /^(?:[0-9]+)?(&>>?|[<>]&|<>|>\||<<<?-?|>>?)(.*)$/
+function redirection(text) {
+  const match = REDIRECTION.exec(text)
+  return match === null ? null : { targetAttached: match[2] !== '' }
+}
+
+/**
+ * Read a simple `$(...)` command substitution starting at `$`. Returns the
+ * closing index and inner command, or null when a quote never closes.
+ * `simple` is false for nested syntax (`$(`, subshells, arithmetic, comments,
+ * heredoc lines); those keep the whole command opaque as before.
+ */
+function scanSubstitution(text, start) {
+  let quote = null
+  let simple = true
+  for (let i = start + 2; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        if (text[i + 1] === '\n' || text[i + 1] === '\r') simple = false
+        i++; continue
+      }
+      if (ch === quote) { quote = null; continue }
+      if (ch === '$' && text[i + 1] === '(') simple = false
+      continue
+    }
+    if (ch === '\\') {
+      if (text[i + 1] === '\n' || text[i + 1] === '\r') simple = false
+      i++; continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === ')') {
+      const inner = text.slice(start + 2, i)
+      if (/(^|[\s;|&(])case([\s;|&)]|$)/.test(inner)) simple = false
+      return { end: i, inner, simple }
+    }
+    if (ch === '(' || ch === '\n' || ch === '\r' || ch === '`') simple = false
+    if (ch === '$' && text[i + 1] === '(') simple = false
+    if (ch === '#') simple = false
+  }
+  return null
+}
 
 /** Tokenize one command, honoring quotes so operators inside strings do not split it. */
 function tokenize(text) {
   const tokens = []
+  const substitutions = []
+  let opaque = false
   let current = ''
   let quote = null
   let dynamic = false
   let splittable = false
   let dynamicAt = -1
+  let redirTail = false
   const noteExpansion = () => {
     if (dynamicAt === -1) dynamicAt = current.length
     dynamic = true
@@ -29,29 +79,52 @@ function tokenize(text) {
       splittable = false
       dynamicAt = -1
     }
+    redirTail = false
   }
-  const operator = (text) => tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1 })
+  const operator = (text) => {
+    tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1 })
+    redirTail = false
+  }
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
     if (quote) {
+      redirTail = false
       if (ch === '\\' && quote === '"') { current += text[++i] ?? ''; continue }
       if (ch === quote) { quote = null; continue }
+      if (quote === '"' && ch === '$' && text[i + 1] === '(') {
+        const sub = scanSubstitution(text, i)
+        if (sub === null) { opaque = true; noteExpansion(); current += ch; continue }
+        noteExpansion()
+        current += '$()'
+        if (sub.simple) substitutions.push(sub.inner)
+        else opaque = true
+        i = sub.end
+        continue
+      }
       if (quote === '"' && ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
       current += ch
       continue
     }
-    if (ch === '"' || ch === "'") { quote = ch; continue }
-    if (ch === '\\') { current += text[++i] ?? ''; continue }
+    if (ch === '"' || ch === "'") { quote = ch; redirTail = false; continue }
+    if (ch === '\\') { current += text[++i] ?? ''; redirTail = false; continue }
     if (ch === ' ' || ch === '\t') { push(); continue }
     const pending = text.slice(i, i + 2)
     if (OPERATORS.has(pending)) { push(); operator(pending); i++; continue }
+    // `>&`, `<&`, `&>` and `>|` are redirections, not `&`/`|` operators.
+    if (ch === '&' && text[i + 1] === '>') { push(); current += ch; redirTail = false; continue }
+    if ((ch === '&' || ch === '|') && redirTail) {
+      current += ch
+      redirTail = false
+      continue
+    }
     if (OPERATORS.has(ch)) { push(); operator(ch); continue }
     if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
     current += ch
+    redirTail = ch === '>' || ch === '<'
   }
   push()
-  return { tokens, unterminated: quote !== null }
+  return { tokens, unterminated: quote !== null, opaque, substitutions }
 }
 
 /** Split a token stream into command segments on shell operators. */
@@ -79,6 +152,18 @@ const basename = (p) => p.split('/').pop() ?? p
 const isEnvAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t.text)
 const tokenText = (t) => t.text
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const guardedPatterns = new Map()
+const mentionsGuarded = (text, binaries) => {
+  for (const binary of binaries) {
+    let pattern = guardedPatterns.get(binary)
+    if (pattern === undefined) {
+      pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(binary)}([^A-Za-z0-9_-]|$)`)
+      guardedPatterns.set(binary, pattern)
+    }
+    if (pattern.test(text)) return true
+  }
+  return false
+}
 
 /** Split `--flag=value`, `-fvalue` or a bare flag name from a token. */
 function splitFlagToken(tok, valueFlags) {
@@ -94,7 +179,7 @@ function splitFlagToken(tok, valueFlags) {
 
 // Wrappers that prepend a command without changing what it does. Seeing one
 // as a segment head means "keep looking", not "give up".
-const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'xargs', 'env'])
+const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'xargs', 'env', 'coproc'])
 // Shell reserved words that may prefix a command in the same segment.
 const SHELL_PREFIXES = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
 
@@ -186,14 +271,19 @@ function dryRunValue(tokens) {
  * @returns {{invocations: object[], ambiguous: boolean}}
  */
 export function parseCommand(command, binaries) {
-  const text = String(command ?? '')
-  const mentionsBinary = [...binaries].some((b) =>
-    new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(b)}([^A-Za-z0-9_-]|$)`).test(text))
+  return parseAt(command, binaries, 0)
+}
 
-  const { tokens, unterminated } = tokenize(text)
+function parseAt(command, binaries, depth) {
+  // Nesting already fails closed in scanSubstitution; bound recursion anyway.
+  if (depth > 8) return { invocations: [], ambiguous: true }
+  const text = String(command ?? '')
+  const mentionsBinary = mentionsGuarded(text, binaries)
+
+  const { tokens, unterminated, opaque, substitutions } = tokenize(text)
   // Quoted parameter expansions stay readable, but an unquoted one can split
   // into arbitrary argv words; keep those globally opaque like before.
-  if (mentionsBinary && (unterminated || tokens.some((t) => t.splittable) || OPAQUE.some((re) => re.test(text)))) {
+  if (mentionsBinary && (unterminated || opaque || tokens.some((t) => t.splittable) || OPAQUE.some((re) => re.test(text)))) {
     return { invocations: [], ambiguous: true }
   }
 
@@ -211,6 +301,12 @@ export function parseCommand(command, binaries) {
     // before the command consume those too.
     while (i < seg.length) {
       const tok = seg[i]
+      const redir = redirection(tok.text)
+      if (redir) {
+        i++
+        if (!redir.targetAttached && i < seg.length) i++
+        continue
+      }
       if (isEnvAssignment(tok)) {
         const eq = tok.text.indexOf('=')
         env[tok.text.slice(0, eq)] = tok.text.slice(eq + 1)
@@ -330,6 +426,17 @@ export function parseCommand(command, binaries) {
       // exactly as the shell would apply it.
       env,
     })
+  }
+
+  // A quoted `$(...)` is judged by recursively parsing its inner command:
+  // a read-only substitution is safe, while one that mutates inherits its
+  // verdict. Unquoted or nested substitutions stayed opaque above.
+  for (const inner of substitutions) {
+    const nested = parseAt(inner, binaries, depth + 1)
+    invocations.push(...nested.invocations)
+    // A binary mentioned inside a substitution that still yielded no
+    // invocation means the inner parser missed a wrapper or shell construct.
+    if (nested.ambiguous || (nested.invocations.length === 0 && mentionsGuarded(inner, binaries))) ambiguous = true
   }
 
   // A bare binary token as a segment head that yielded no invocation is
