@@ -137,11 +137,11 @@ config:
 
 ## Failing closed
 
-A gate that can be talked around is worse than none. Anything unparseable — `sh -c`, complex command substitutions, backticks, `eval`, `xargs`, an unterminated quote — is treated as a mutation: denied if the text contains an irreversible verb, asked otherwise. An unknown verb asks rather than allows.
+A gate that can be talked around is worse than none. Active `sh -c`, `eval`, `xargs`, backticks or complex command substitutions, and an unterminated quote, are treated as a mutation when a guarded binary is mentioned: denied if the text contains an irreversible verb, asked otherwise. A guarded word inside quoted data — a grep pattern, or a single-quoted inline script — is not executed and does not by itself make the command ambiguous. An unknown verb asks rather than allows.
 
-Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `kubectl --context "$ctx" get pods` is one argv word and leaves the verb and flags readable, so the command is judged normally (and a variable context is not statically known, so it counts as production). An unquoted expansion can split into several words, and an expansion in the command name, verb or flag name can change what runs, so those commands stay ambiguous. An attached `--dry-run=...` value that is dynamic or not a known dry-run mode is not treated as a dry run.
+Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `kubectl --context "$ctx" get pods` is one argv word and leaves the verb and flags readable, so the command is judged normally (and a variable context is not statically known, so it counts as production). An unquoted expansion can split into several words, and an expansion in the command name, verb or flag name can change what runs, so those commands stay ambiguous. In assignment position (`tree=$(git rev-parse HEAD)`) an unquoted command substitution is not word-split and is parsed like a quoted substitution; the same form as an argument stays opaque. An attached `--dry-run=...` value that is dynamic or not a known dry-run mode is not treated as a dry run.
 
-A double-quoted `$(...)` substitution holding a simple, single-line command is parsed recursively, so `echo "$(kubectl config current-context)"` and other read-only substitutions are judged by their inner command; an inner delete or write keeps its verdict. Unquoted or nested substitutions, comments, `case`, subshells, arithmetic and backticks stay opaque.
+A double-quoted `$(...)` substitution holding a simple, single-line command is parsed recursively, so `echo "$(kubectl config current-context)"` and other read-only substitutions are judged by their inner command; an inner delete or write keeps its verdict. A simple unquoted `$(...)` in assignment position is parsed the same way. Other unquoted or nested substitutions, comments, `case`, subshells, arithmetic and active backticks stay opaque.
 
 ## What this is not
 
