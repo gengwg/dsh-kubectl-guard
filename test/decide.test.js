@@ -92,6 +92,10 @@ const cases = [
   ['quoted substitution secret read asks', 'echo "$(kubectl get secret db -o yaml)"', 'ask'],
   ['quoted substitution config view --raw asks', 'echo "$(kubectl config view --raw)"', 'ask'],
   ['quoted substitution assignment delete denies', 'X="$(kubectl delete pod x)"; echo "$X"', 'deny'],
+  ['assignment substitution parses read', 'tree=$(git rev-parse HEAD); echo "$tree"', 'allow'],
+  ['assignment substitution parses safe guarded read', 'x=$(kubectl get pods)', 'allow'],
+  ['assignment substitution secret read asks', 'x=$(kubectl get secret db -o yaml)', 'ask'],
+  ['assignment substitution delete denies', 'x=$(kubectl delete pod x)', 'deny'],
   ['substitution in verb stays ambiguous', 'kubectl $(echo delete) pod x',      'deny'],
   ['unquoted substitution stays opaque', 'echo $(kubectl get pods)',            'ask'],
   ['unquoted expansion inside substitution stays opaque', 'echo "$(kubectl get pods -n $NS)"', 'ask'],
@@ -125,6 +129,19 @@ const cases = [
   ['mention in grep is not gated',    'grep -rn "kubectl delete" runbooks/',  'allow'],
   ['mention in echo is not gated',    'echo "run kubectl delete carefully"',  'allow'],
   ['mention in echo with variable is not gated', 'echo "kubectl delete $X"',  'allow'],
+  // Quoted data stays inert even when another word on the line uses an
+  // unquoted form, or when a single-quoted script contains backticks.
+  ['quoted grep mention with git substitution', "grep -c 'kubectl config current-context' README.md; tree=$(git rev-parse HEAD^{tree}); echo \"$tree\"", 'allow'],
+  ['single-quoted node script with backticks', "node -e 'const c = `grep -c \"kubectl config current-context\" f; x=$(git rev-parse HEAD)`; console.log(c)'", 'allow'],
+  // Active forms remain guarded.
+  ['active backtick read asks',        "echo `kubectl get pods`",             'ask'],
+  ['active backtick delete denies',    "echo `kubectl delete pod x`",         'deny'],
+  ['backtick in single quotes is inert', "echo '`kubectl delete pod x`'",     'allow'],
+  ['eval with static guarded command denies', "eval 'kubectl delete pod x'",  'deny'],
+  ['eval with variable command denies', 'CMD=kubectl; eval "$CMD delete pod x"', 'deny'],
+  ['xargs with guarded command denies', 'echo pod-x | xargs kubectl delete pod', 'deny'],
+  ['eval and xargs words in grep are inert', "grep -n -e 'eval xargs' -e 'kubectl delete' README.md", 'allow'],
+  ['shell -c date with mention elsewhere', "grep -n 'kubectl' README.md; bash -c date", 'allow'],
   // Pass-through wrappers are seen through.
   ['sudo delete denies',              'sudo kubectl delete pod x',            'deny'],
   ['sudo -u form denies',             'sudo -u root kubectl delete pod x',    'deny'],
@@ -171,6 +188,19 @@ for (const [title, command, expected] of cases) {
     assert.equal(decide(command, cfg, env).action, expected, command)
   })
 }
+
+test('multiline git and grep command with a quoted guarded mention is allowed', () => {
+  _clearCache()
+  const command = `cd /tmp/work
+git diff > /tmp/work/out.patch
+wc -l /tmp/work/out.patch
+echo "=== markers"
+grep -c 'kubectl config current-context' /tmp/work/notes.md 2>/dev/null || true
+grep -c 'Rate limits and search lag' /tmp/work/notes.md 2>/dev/null || true
+tree=$(git rev-parse HEAD^{tree}); echo "tree $tree"
+git apply --3way --check /tmp/work/out.patch 2>&1 | head -10; echo "rc=$?"`
+  assert.equal(decide(command, cfg, env).action, 'allow')
+})
 
 test('unresolvable kubeconfig is treated as production', () => {
   _clearCache()

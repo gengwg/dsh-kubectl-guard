@@ -4,9 +4,6 @@
 // cannot confidently read is reported as ambiguous, and the caller treats
 // ambiguity as a mutation.
 
-// `$(...)` is handled structurally in tokenize(): simple quoted substitutions
-// are parsed recursively and unclear forms are marked opaque there.
-const OPAQUE = [/`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
 
@@ -59,6 +56,7 @@ function scanSubstitution(text, start) {
 function tokenize(text) {
   const tokens = []
   const substitutions = []
+  const unquotedSubstitutions = []
   let opaque = false
   let current = ''
   let quote = null
@@ -66,13 +64,20 @@ function tokenize(text) {
   let splittable = false
   let dynamicAt = -1
   let redirTail = false
-  const noteExpansion = () => {
+  let atCommandStart = true
+  // A word in assignment position (`X=...`) is not word-split. The same text
+  // after a command name is an ordinary argument and still splits.
+  const assignmentWord = () =>
+    atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(current)
+  const noteExpansion = (splits = quote === null) => {
     if (dynamicAt === -1) dynamicAt = current.length
     dynamic = true
-    if (quote === null) splittable = true
+    if (splits) splittable = true
   }
   const push = () => {
     if (current !== '') {
+      const assignment = atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(current)
+      if (atCommandStart && !assignment) atCommandStart = false
       tokens.push({ text: current, dynamic, splittable, dynamicAt })
       current = ''
       dynamic = false
@@ -84,6 +89,7 @@ function tokenize(text) {
   const operator = (text) => {
     tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1 })
     redirTail = false
+    atCommandStart = true
   }
 
   for (let i = 0; i < text.length; i++) {
@@ -92,6 +98,8 @@ function tokenize(text) {
       redirTail = false
       if (ch === '\\' && quote === '"') { current += text[++i] ?? ''; continue }
       if (ch === quote) { quote = null; continue }
+      // An unescaped backtick is active in double quotes but literal in single quotes.
+      if (quote === '"' && ch === '`') { opaque = true; current += ch; continue }
       if (quote === '"' && ch === '$' && text[i + 1] === '(') {
         const sub = scanSubstitution(text, i)
         if (sub === null) { opaque = true; noteExpansion(); current += ch; continue }
@@ -108,6 +116,20 @@ function tokenize(text) {
     }
     if (ch === '"' || ch === "'") { quote = ch; redirTail = false; continue }
     if (ch === '\\') { current += text[++i] ?? ''; redirTail = false; continue }
+    if (ch === '`') { opaque = true; current += ch; redirTail = false; continue }
+    if (ch === '$' && text[i + 1] === '(') {
+      const sub = scanSubstitution(text, i)
+      if (sub === null) { opaque = true; noteExpansion(); current += ch; redirTail = false; continue }
+      const assignment = assignmentWord()
+      noteExpansion(!assignment)
+      current += '$()'
+      redirTail = false
+      if (!sub.simple) opaque = true
+      else if (assignment) substitutions.push(sub.inner)
+      else unquotedSubstitutions.push(sub.inner)
+      i = sub.end
+      continue
+    }
     if (ch === ' ' || ch === '\t') { push(); continue }
     const pending = text.slice(i, i + 2)
     if (OPERATORS.has(pending)) { push(); operator(pending); i++; continue }
@@ -119,12 +141,12 @@ function tokenize(text) {
       continue
     }
     if (OPERATORS.has(ch)) { push(); operator(ch); continue }
-    if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
+    if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion(!assignmentWord())
     current += ch
     redirTail = ch === '>' || ch === '<'
   }
   push()
-  return { tokens, unterminated: quote !== null, opaque, substitutions }
+  return { tokens, unterminated: quote !== null, opaque, substitutions, unquotedSubstitutions }
 }
 
 /** Split a token stream into command segments on shell operators. */
@@ -179,7 +201,7 @@ function splitFlagToken(tok, valueFlags) {
 
 // Wrappers that prepend a command without changing what it does. Seeing one
 // as a segment head means "keep looking", not "give up".
-const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'xargs', 'env', 'coproc'])
+const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'env', 'coproc'])
 // Shell reserved words that may prefix a command in the same segment.
 const SHELL_PREFIXES = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
 
@@ -271,19 +293,20 @@ function dryRunValue(tokens) {
  * @returns {{invocations: object[], ambiguous: boolean}}
  */
 export function parseCommand(command, binaries) {
-  return parseAt(command, binaries, 0)
+  return parseAt(command, binaries, 0, false)
 }
 
-function parseAt(command, binaries, depth) {
+function parseAt(command, binaries, depth, inheritedMention) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
   if (depth > 8) return { invocations: [], ambiguous: true }
   const text = String(command ?? '')
-  const mentionsBinary = mentionsGuarded(text, binaries)
+  const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
-  const { tokens, unterminated, opaque, substitutions } = tokenize(text)
-  // Quoted parameter expansions stay readable, but an unquoted one can split
-  // into arbitrary argv words; keep those globally opaque like before.
-  if (mentionsBinary && (unterminated || opaque || tokens.some((t) => t.splittable) || OPAQUE.some((re) => re.test(text)))) {
+  const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions } = tokenize(text)
+  // Unterminated syntax, complex substitutions and unquoted substitutions
+  // outside assignment position remain opaque. A literal mention inside
+  // another command's argument no longer triggers this by itself.
+  if (mentionsBinary && (unterminated || opaque || unquotedSubstitutions.length > 0)) {
     return { invocations: [], ambiguous: true }
   }
 
@@ -346,13 +369,31 @@ function parseAt(command, binaries, depth) {
       if (mentionsBinary) ambiguous = true
       continue
     }
-    if (!binaries.has(basename(head.text))) {
+    const headBase = basename(head.text)
+    const argsAfterHead = seg.slice(i + 1)
+    const shellCommand = (headBase === 'sh' || headBase === 'bash') &&
+      argsAfterHead.some((t) => !t.dynamic && /^-[A-Za-z]*c[A-Za-z]*$/.test(t.text))
+    if (headBase === 'eval' || headBase === 'xargs' || shellCommand) {
+      const argsCanHide = argsAfterHead.some((t) =>
+        mentionsGuarded(t.text, binaries) || t.dynamic || t.splittable)
+      if (mentionsBinary && (headBase === 'xargs' || argsCanHide)) {
+        ambiguous = true
+        continue
+      }
+    }
+    if (!binaries.has(headBase)) {
       // A wrapper flag we do not know may have consumed the real command as
       // its value. If a guarded binary or another dynamic word sits later in
       // the same segment, the wrapper scan is off: treat the segment as opaque.
       if (consumedWrapper && mentionsBinary && seg.slice(i).some((t) => binaries.has(basename(t.text)) || t.dynamic)) {
         ambiguous = true
       }
+      continue
+    }
+    // An unquoted expansion in a guarded command can split into extra argv
+    // words, so keep the segment ambiguous instead of trusting its verb.
+    if (seg.some((t) => t.splittable)) {
+      ambiguous = true
       continue
     }
 
@@ -430,9 +471,11 @@ function parseAt(command, binaries, depth) {
 
   // A quoted `$(...)` is judged by recursively parsing its inner command:
   // a read-only substitution is safe, while one that mutates inherits its
-  // verdict. Unquoted or nested substitutions stayed opaque above.
+  // verdict. An unquoted substitution in assignment position joins this list
+  // because assignment values are not word-split; other unquoted or nested
+  // substitutions stayed opaque above.
   for (const inner of substitutions) {
-    const nested = parseAt(inner, binaries, depth + 1)
+    const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
     invocations.push(...nested.invocations)
     // A binary mentioned inside a substitution that still yielded no
     // invocation means the inner parser missed a wrapper or shell construct.
