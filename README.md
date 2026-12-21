@@ -137,7 +137,9 @@ config:
 
 ## Failing closed
 
-A gate that can be talked around is worse than none. Anything unparseable — `sh -c`, command substitution, an unterminated quote — is treated as a mutation: denied if the text contains an irreversible verb, asked otherwise. An unknown verb asks rather than allows.
+A gate that can be talked around is worse than none. Anything unparseable — `sh -c`, command substitution, backticks, `eval`, `xargs`, an unterminated quote — is treated as a mutation: denied if the text contains an irreversible verb, asked otherwise. An unknown verb asks rather than allows.
+
+Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `kubectl --context "$ctx" get pods` is one argv word and leaves the verb and flags readable, so the command is judged normally (and a variable context is not statically known, so it counts as production). An unquoted expansion can split into several words, and an expansion in the command name, verb or flag name can change what runs, so those commands stay ambiguous. An attached `--dry-run=...` value that is dynamic or not a known dry-run mode is not treated as a dry run.
 
 ## What this is not
 
@@ -156,7 +158,7 @@ credential away rather than filtering the command.
 ## Limitations
 
 - Only `kubectl`. helm, argocd and flux are not covered; the verb table is data, so adding them is an edit to `src/verbs.js`.
-- Pass-through wrappers (`sudo`, `time`, `nice`, ...) are seen through, but only until a bare-token wrapper argument: `timeout 30 kubectl delete ...` is not gated, because `30` ends the wrapper chain.
+- Pass-through wrappers (`sudo`, `time`, `nice`, `timeout`, ...) are seen through, including their value-taking options and `timeout`'s duration. A wrapper that takes a bare positional argument before the command, such as `chrt -f 10 kubectl ...` or `taskset 0x1 kubectl ...`, misaligns the scan; when a guarded binary follows in that segment it is treated as ambiguous (asks or denies) rather than skipped.
 - Secret reads are recognized by the resource names on the command line. `get -f manifests/ -o yaml` prints any Secret the manifests name without asking, and so does `exec` into a pod that mounts one (though `exec` asks as a write).
 - `current-context` is read with a line-anchored regex, not a YAML parser. Unreadable or unmatched means production, so the failure direction is safe.
 - The pseudonym salt is per-process: ids are stable within a session, not across restarts.

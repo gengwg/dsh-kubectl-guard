@@ -9,8 +9,8 @@ import { label } from './redact.js'
 
 const RANK = { allow: 0, ask: 1, deny: 2 }
 
-/** A dry run mutates nothing, so it drops to a read. */
-const isDryRun = (inv) => inv.dryRun !== undefined && inv.dryRun !== 'none'
+/** Matcher normalizes known dry-run modes to true; everything else is false. */
+const isDryRun = (inv) => inv.dryRun === true
 
 export function decide(command, cfg, env = process.env) {
   const binaries = new Set(cfg.binaries)
