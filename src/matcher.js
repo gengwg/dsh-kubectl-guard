@@ -6,6 +6,7 @@
 
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
+const isAssignmentWord = (text) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(text)
 
 // Redirections may precede the command word (`2>&1 kubectl ...`). Match an
 // optional fd plus the operator and note whether the target is attached.
@@ -67,8 +68,7 @@ function tokenize(text) {
   let atCommandStart = true
   // A word in assignment position (`X=...`) is not word-split. The same text
   // after a command name is an ordinary argument and still splits.
-  const assignmentWord = () =>
-    atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(current)
+  const assignmentWord = () => atCommandStart && isAssignmentWord(current)
   const noteExpansion = (splits = quote === null) => {
     if (dynamicAt === -1) dynamicAt = current.length
     dynamic = true
@@ -76,7 +76,7 @@ function tokenize(text) {
   }
   const push = () => {
     if (current !== '') {
-      const assignment = atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(current)
+      const assignment = atCommandStart && isAssignmentWord(current)
       if (atCommandStart && !assignment) atCommandStart = false
       tokens.push({ text: current, dynamic, splittable, dynamicAt })
       current = ''
@@ -94,13 +94,20 @@ function tokenize(text) {
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
-    if (quote) {
+    if (quote === "'") {
+      // Single quotes are literal: backticks and expansions are inert.
       redirTail = false
-      if (ch === '\\' && quote === '"') { current += text[++i] ?? ''; continue }
-      if (ch === quote) { quote = null; continue }
-      // An unescaped backtick is active in double quotes but literal in single quotes.
-      if (quote === '"' && ch === '`') { opaque = true; current += ch; continue }
-      if (quote === '"' && ch === '$' && text[i + 1] === '(') {
+      if (ch === "'") { quote = null; continue }
+      current += ch
+      continue
+    }
+    if (ch === '\\') { current += text[++i] ?? ''; redirTail = false; continue }
+    // An unescaped backtick is active outside single quotes, including in double quotes.
+    if (ch === '`') { opaque = true; current += ch; redirTail = false; continue }
+    if (quote === '"') {
+      redirTail = false
+      if (ch === '"') { quote = null; continue }
+      if (ch === '$' && text[i + 1] === '(') {
         const sub = scanSubstitution(text, i)
         if (sub === null) { opaque = true; noteExpansion(); current += ch; continue }
         noteExpansion()
@@ -110,13 +117,11 @@ function tokenize(text) {
         i = sub.end
         continue
       }
-      if (quote === '"' && ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
+      if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
       current += ch
       continue
     }
     if (ch === '"' || ch === "'") { quote = ch; redirTail = false; continue }
-    if (ch === '\\') { current += text[++i] ?? ''; redirTail = false; continue }
-    if (ch === '`') { opaque = true; current += ch; redirTail = false; continue }
     if (ch === '$' && text[i + 1] === '(') {
       const sub = scanSubstitution(text, i)
       if (sub === null) { opaque = true; noteExpansion(); current += ch; redirTail = false; continue }
@@ -171,7 +176,7 @@ const VALUE_FLAGS = new Set([
 const SHORT_VALUE_FLAGS = new Set([...VALUE_FLAGS].filter((f) => f.length === 2 && f[0] === '-' && f[1] !== '-'))
 
 const basename = (p) => p.split('/').pop() ?? p
-const isEnvAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t.text)
+const isEnvAssignment = (t) => isAssignmentWord(t.text)
 const tokenText = (t) => t.text
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const guardedPatterns = new Map()

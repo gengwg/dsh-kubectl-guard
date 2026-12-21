@@ -83,6 +83,7 @@ const cases = [
   ['dynamic auth subcommand asks',    'kubectl auth "$SUB"',                    'ask'],
   ['dynamic replicas asks',           'kubectl scale deploy/web --replicas="$R"', 'ask'],
   ['unquoted expansion stays opaque', 'kubectl get pods -n $NS',                'ask'],
+  ['unquoted resource variable asks', 'kubectl get $NS',                        'ask'],
   // A quoted `$(...)` substitution runs a nested command; judge that command
   // by its own verdict and leave complex forms opaque.
   ['quoted substitution read is allowed', 'echo "context: $(kubectl config current-context)"', 'allow'],
@@ -140,6 +141,14 @@ const cases = [
   ['eval with static guarded command denies', "eval 'kubectl delete pod x'",  'deny'],
   ['eval with variable command denies', 'CMD=kubectl; eval "$CMD delete pod x"', 'deny'],
   ['xargs with guarded command denies', 'echo pod-x | xargs kubectl delete pod', 'deny'],
+  ['eval after and-chain denies',      "true && eval 'kubectl delete pod x'", 'deny'],
+  ['xargs after semicolon denies',     'true; xargs kubectl delete pod',      'deny'],
+  ['sh -c guarded read asks',          "sh -c 'kubectl get pods'",            'ask'],
+  ['eval in substitution asks',        "echo \"$(eval 'kubectl get pods')\"", 'ask'],
+  ['sh -c in substitution asks',       "echo \"$(sh -c 'kubectl get pods')\"", 'ask'],
+  ['xargs in substitution denies',     'echo "$(xargs kubectl delete pod)"',  'deny'],
+  ['assignment prefix before substitution denies', 'FOO=1 $(echo kubectl delete pod x)', 'deny'],
+  ['assignment prefix before guarded read asks', 'FOO=1 $(echo kubectl get pods)', 'ask'],
   ['eval and xargs words in grep are inert', "grep -n -e 'eval xargs' -e 'kubectl delete' README.md", 'allow'],
   ['shell -c date with mention elsewhere', "grep -n 'kubectl' README.md; bash -c date", 'allow'],
   // Pass-through wrappers are seen through.
