@@ -258,7 +258,9 @@ function dryRunValue(tokens) {
  * @param {Set<string>} binaries guarded binary basenames, e.g. kubectl, k
  * @returns {{invocations: object[], ambiguous: boolean}}
  */
-export function parseCommand(command, binaries) {
+export function parseCommand(command, binaries, depth = 0) {
+  // Nesting already fails closed in scanSubstitution; bound recursion anyway.
+  if (depth > 8) return { invocations: [], ambiguous: true }
   const text = String(command ?? '')
   const mentionsBinary = mentionsGuarded(text, binaries)
 
@@ -414,7 +416,7 @@ export function parseCommand(command, binaries) {
   // a read-only substitution is safe, while one that mutates inherits its
   // verdict. Unquoted or nested substitutions stayed opaque above.
   for (const inner of substitutions) {
-    const nested = parseCommand(inner, binaries)
+    const nested = parseCommand(inner, binaries, depth + 1)
     invocations.push(...nested.invocations)
     // A binary mentioned inside a substitution that still yielded no
     // invocation means the inner parser missed a wrapper or shell construct.
