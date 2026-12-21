@@ -97,6 +97,7 @@ const cases = [
   ['assignment substitution parses safe guarded read', 'x=$(kubectl get pods)', 'allow'],
   ['assignment substitution secret read asks', 'x=$(kubectl get secret db -o yaml)', 'ask'],
   ['assignment substitution delete denies', 'x=$(kubectl delete pod x)', 'deny'],
+  ['leading redirection before assignment substitution', '2>&1 FOO=$(git rev-parse HEAD) kubectl get pods', 'allow'],
   ['substitution in verb stays ambiguous', 'kubectl $(echo delete) pod x',      'deny'],
   ['unquoted substitution stays opaque', 'echo $(kubectl get pods)',            'ask'],
   ['unquoted expansion inside substitution stays opaque', 'echo "$(kubectl get pods -n $NS)"', 'ask'],

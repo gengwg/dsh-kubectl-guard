@@ -77,7 +77,7 @@ function tokenize(text) {
   const push = () => {
     if (current !== '') {
       const assignment = atCommandStart && isAssignmentWord(current)
-      if (atCommandStart && !assignment) atCommandStart = false
+      if (atCommandStart && !assignment && redirection(current) === null) atCommandStart = false
       tokens.push({ text: current, dynamic, splittable, dynamicAt })
       current = ''
       dynamic = false
@@ -308,9 +308,9 @@ function parseAt(command, binaries, depth, inheritedMention) {
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
   const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions } = tokenize(text)
-  // Unterminated syntax, complex substitutions and unquoted substitutions
-  // outside assignment position remain opaque. A literal mention inside
-  // another command's argument no longer triggers this by itself.
+  // Unterminated syntax, opaque constructs (complex substitutions, active
+  // backticks) and unquoted substitutions outside assignment position fail
+  // closed.
   if (mentionsBinary && (unterminated || opaque || unquotedSubstitutions.length > 0)) {
     return { invocations: [], ambiguous: true }
   }
