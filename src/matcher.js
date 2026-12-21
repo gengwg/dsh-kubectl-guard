@@ -4,31 +4,50 @@
 // cannot confidently read is reported as ambiguous, and the caller treats
 // ambiguity as a mutation.
 
-const OPAQUE = [/\$\{?[A-Za-z_]/, /\$\(/, /`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
+const OPAQUE = [/\$\(/, /`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
+const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
 
 /** Tokenize one command, honoring quotes so operators inside strings do not split it. */
 function tokenize(text) {
   const tokens = []
   let current = ''
   let quote = null
-  let pending = ''
-  const push = () => { if (current !== '') { tokens.push(current); current = '' } }
+  let dynamic = false
+  let splittable = false
+  let dynamicAt = -1
+  const noteExpansion = () => {
+    if (dynamicAt === -1) dynamicAt = current.length
+    dynamic = true
+    if (quote === null) splittable = true
+  }
+  const push = () => {
+    if (current !== '') {
+      tokens.push({ text: current, dynamic, splittable, dynamicAt })
+      current = ''
+      dynamic = false
+      splittable = false
+      dynamicAt = -1
+    }
+  }
+  const operator = (text) => tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1 })
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
     if (quote) {
       if (ch === '\\' && quote === '"') { current += text[++i] ?? ''; continue }
       if (ch === quote) { quote = null; continue }
+      if (quote === '"' && ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
       current += ch
       continue
     }
     if (ch === '"' || ch === "'") { quote = ch; continue }
     if (ch === '\\') { current += text[++i] ?? ''; continue }
     if (ch === ' ' || ch === '\t') { push(); continue }
-    pending = text.slice(i, i + 2)
-    if (OPERATORS.has(pending)) { push(); tokens.push(pending); i++; continue }
-    if (OPERATORS.has(ch)) { push(); tokens.push(ch); continue }
+    const pending = text.slice(i, i + 2)
+    if (OPERATORS.has(pending)) { push(); operator(pending); i++; continue }
+    if (OPERATORS.has(ch)) { push(); operator(ch); continue }
+    if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion()
     current += ch
   }
   push()
@@ -39,7 +58,7 @@ function tokenize(text) {
 function segments(tokens) {
   const out = [[]]
   for (const t of tokens) {
-    if (OPERATORS.has(t)) out.push([])
+    if (OPERATORS.has(t.text)) out.push([])
     else out[out.length - 1].push(t)
   }
   return out.filter((s) => s.length > 0)
@@ -54,19 +73,49 @@ const VALUE_FLAGS = new Set([
   '--timeout', '--grace-period', '--field-selector', '--container', '-c',
   '--from-literal', '--from-file', '--overrides', '--subresource',
 ])
+const SHORT_VALUE_FLAGS = new Set([...VALUE_FLAGS].filter((f) => f.length === 2 && f[0] === '-' && f[1] !== '-'))
 
 const basename = (p) => p.split('/').pop() ?? p
-const isEnvAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)
+const isEnvAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t.text)
+const tokenText = (t) => t.text
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** Split `--flag=value`, `-fvalue` or a bare flag name from a token. */
+function splitFlagToken(tok, valueFlags) {
+  const t = tok.text
+  const eq = t.indexOf('=')
+  if (eq !== -1) return { name: t.slice(0, eq), attached: true }
+  if (t.startsWith('-') && !t.startsWith('--')) {
+    const short = t.slice(0, 2)
+    if (valueFlags.has(short) && t.length > 2) return { name: short, attached: true }
+  }
+  return { name: t, attached: false }
+}
 
 // Wrappers that prepend a command without changing what it does. Seeing one
 // as a segment head means "keep looking", not "give up".
-const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'xargs'])
+const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'xargs', 'env'])
+// Shell reserved words that may prefix a command in the same segment.
+const SHELL_PREFIXES = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
 
 // Wrapper flags that consume the following token, so the value is not
 // mistaken for the command (`sudo -u root kubectl ...`). Most wrapper flags
-// take no value (-n, -p, -v, --signal, --preserve-env, ...); these do.
-const WRAPPER_VALUE_FLAGS = new Set(['-n', '--nice', '-u', '--user', '-g', '--group', '-C', '--chdir'])
+// take no value; this maps the value-taking ones per wrapper.
+const WRAPPER_VALUE_FLAGS = new Map([
+  ['sudo', new Set(['-u', '--user', '-g', '--group', '-C', '--close-from', '-D', '--chdir', '-p', '--prompt', '-r', '--role', '-t', '--type', '-U', '--other-user', '-h', '--host'])],
+  ['doas', new Set(['-u', '-C'])],
+  ['nice', new Set(['-n', '--adjustment', '--nice'])],
+  ['timeout', new Set(['-s', '--signal', '-k', '--kill-after'])],
+  ['env', new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string'])],
+  ['ionice', new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid'])],
+  ['taskset', new Set(['-c', '--cpu-list', '-p', '--pid'])],
+  ['chrt', new Set(['-T', '--sched-runtime', '-D', '--sched-deadline', '-P', '--sched-period'])],
+  ['exec', new Set(['-a'])],
+  ['time', new Set(['-f', '--format', '-o', '--output'])],
+  ['stdbuf', new Set(['-i', '--input', '-o', '--output', '-e', '--error'])],
+])
+// Wrappers that require positional arguments before the wrapped command.
+const WRAPPER_POSITIONALS = new Map([['timeout', 1]])
 
 /**
  * Read `--flag value` or `--flag=value` from a token list. pflag applies the
@@ -74,13 +123,26 @@ const WRAPPER_VALUE_FLAGS = new Set(['-n', '--nice', '-u', '--user', '-g', '--gr
  * would let `--dry-run=client --dry-run=none` pass as a dry run.
  */
 function flag(tokens, name) {
+  return flagInfo(tokens, name).value
+}
+
+function flagInfo(tokens, name) {
   let value
+  let dynamic = false
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]
-    if (t === name) { value = tokens[i + 1]; i++; continue }
-    if (t.startsWith(`${name}=`)) value = t.slice(name.length + 1)
+    const t = tokens[i].text
+    if (t === name) {
+      value = tokens[i + 1]?.text
+      dynamic = tokens[i + 1]?.dynamic ?? false
+      i++
+      continue
+    }
+    if (t.startsWith(`${name}=`)) {
+      value = t.slice(name.length + 1)
+      dynamic = tokens[i].dynamic
+    }
   }
-  return value
+  return { value, dynamic }
 }
 
 /**
@@ -91,11 +153,26 @@ function flag(tokens, name) {
 function outputFormat(tokens) {
   let value
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]
-    if (t === '--output') { value = tokens[++i]; continue }
+    const t = tokens[i].text
+    if (t === '--output') { value = tokens[++i]?.text; continue }
     if (t.startsWith('--output=')) { value = t.slice('--output='.length); continue }
     const short = /^-[A-Za-z]*?o(.*)$/.exec(t)
-    if (short) value = short[1] === '' ? tokens[++i] : short[1].replace(/^=/, '')
+    if (short) value = short[1] === '' ? tokens[++i]?.text : short[1].replace(/^=/, '')
+  }
+  return value
+}
+
+/**
+ * `--dry-run` is a string flag with a pflag NoOptDefVal: a bare `--dry-run`
+ * never consumes the next token and means client-side dry-run; only the
+ * attached `--dry-run=value` form sets a mode. Last occurrence wins.
+ */
+function dryRunValue(tokens) {
+  let value
+  for (const tok of tokens) {
+    const t = tok.text
+    if (t === '--dry-run') value = 'unchanged'
+    else if (t.startsWith('--dry-run=')) value = tok.dynamic ? null : t.slice('--dry-run='.length)
   }
   return value
 }
@@ -121,66 +198,124 @@ export function parseCommand(command, binaries) {
   for (const seg of segments(tokens)) {
     let i = 0
     const env = {}
-    while (i < seg.length && isEnvAssignment(seg[i])) {
-      const eq = seg[i].indexOf('=')
-      env[seg[i].slice(0, eq)] = seg[i].slice(eq + 1)
+    let prefixUncertain = false
+    // See through shell keywords, env assignments and pass-through wrappers
+    // (`sudo kubectl ...`, `time k ...`, `timeout 30 kubectl ...`). Wrapper
+    // flags consume their declared values; wrappers with positional arguments
+    // before the command consume those too.
+    while (i < seg.length) {
+      const tok = seg[i]
+      if (isEnvAssignment(tok)) {
+        const eq = tok.text.indexOf('=')
+        env[tok.text.slice(0, eq)] = tok.text.slice(eq + 1)
+        i++
+        continue
+      }
+      if (!tok.dynamic && !tok.splittable && SHELL_PREFIXES.has(tok.text)) {
+        i++
+        continue
+      }
+      const base = basename(tok.text)
+      if (tok.dynamic || tok.splittable || !WRAPPERS.has(base)) break
       i++
-    }
-    // See through pass-through wrappers (`sudo kubectl ...`, `time k ...`).
-    // Flags are skipped (WRAPPER_VALUE_FLAGS consume one value); the scan
-    // stops at the first bare token, which is the command — or another
-    // wrapper, continuing the chain. A wrapper argument that is a bare token
-    // (`timeout 30 ...`) ends the chain and the segment is skipped: a gap,
-    // but a fail-open one only for that specific composition.
-    while (i < seg.length && WRAPPERS.has(basename(seg[i]))) {
-      i++
-      while (i < seg.length && seg[i].startsWith('-')) {
-        if (WRAPPER_VALUE_FLAGS.has(seg[i])) i++   // skip this flag's value
+      const valueFlags = WRAPPER_VALUE_FLAGS.get(base) ?? new Set()
+      while (i < seg.length && seg[i].text.startsWith('-')) {
+        const flagTok = seg[i]
+        const { name: flagName, attached } = splitFlagToken(flagTok, valueFlags)
+        if (flagTok.dynamic && flagTok.dynamicAt < flagName.length) prefixUncertain = true
+        if (base === 'env' && (flagName === '-S' || flagName === '--split-string')) prefixUncertain = true
+        i++
+        if (valueFlags.has(flagName) && !attached) i++   // skip this flag's value
+      }
+      const positional = WRAPPER_POSITIONALS.get(base) ?? 0
+      for (let n = 0; n < positional && i < seg.length; n++) {
+        if (seg[i].text.startsWith('-')) break
         i++
       }
-      while (i < seg.length && isEnvAssignment(seg[i])) i++
     }
     const head = seg[i]
-    if (head === undefined || !binaries.has(basename(head))) continue
+    if (prefixUncertain && mentionsBinary) {
+      ambiguous = true
+      continue
+    }
+    if (head === undefined) continue
+    if (head.dynamic || head.splittable) {
+      if (mentionsBinary) ambiguous = true
+      continue
+    }
+    if (!binaries.has(basename(head.text))) continue
 
     // pflag stops flag parsing at `--`; for exec/cp, everything after it is
     // the remote command line, not kubectl flags.
     const afterDashDash = seg.slice(i + 1)
-    const dd = afterDashDash.indexOf('--')
+    const dd = afterDashDash.findIndex((t) => t.text === '--')
     const rest = dd === -1 ? afterDashDash : afterDashDash.slice(0, dd)
+    // An unquoted expansion can split into multiple argv words, so it can
+    // change the verb or inject flags. Keep the whole segment ambiguous.
+    if (seg.some((t) => t.splittable)) {
+      ambiguous = true
+      continue
+    }
     const positional = []
+    let dynamicArgs = false
+    let dynamicInput = false
+    let segmentAmbiguous = false
     for (let j = 0; j < rest.length; j++) {
-      const t = rest[j]
+      const tok = rest[j]
+      const t = tok.text
       if (t.startsWith('-')) {
-        if (VALUE_FLAGS.has(t)) j++   // skip this flag's value
+        const { name, attached } = splitFlagToken(tok, SHORT_VALUE_FLAGS)
+        if (tok.dynamic && tok.dynamicAt < name.length) {
+          segmentAmbiguous = true
+          break
+        }
+        if (VALUE_FLAGS.has(name)) {
+          const valueTok = attached ? tok : rest[j + 1]
+          const valueDynamic = attached
+            ? tok.dynamic && tok.dynamicAt >= name.length
+            : valueTok?.dynamic
+          if (name === '-f' || name === '--filename') {
+            if (valueDynamic) dynamicInput = true
+          }
+          if (!attached) j++   // skip this flag's value
+        }
         continue
       }
-      positional.push(t)
+      positional.push(tok)
     }
-    const [verb, sub] = positional
-    if (verb === undefined) { ambiguous = true; continue }
+    if (segmentAmbiguous) { ambiguous = true; continue }
+    const [verbTok, subTok] = positional
+    if (verbTok === undefined) { ambiguous = true; continue }
+    if (verbTok.dynamic) { ambiguous = true; continue }
+    if (subTok?.dynamic && verbTok.text === 'auth') { ambiguous = true; continue }
+    if (positional.slice(1).some((t) => t.dynamic)) dynamicArgs = true
+    const verb = verbTok.text
+    const sub = subTok?.text
 
     const replicasRaw = flag(rest, '--replicas')
-    const dryRun = flag(rest, '--dry-run')
+    const rawInfo = flagInfo(rest, '--raw')
+    const hasRaw = rest.some((t) => t.text === '--raw' || t.text.startsWith('--raw='))
     invocations.push({
       verb,
       sub,
       // Every positional after the verb: `get cm/app secret/db` names two resources.
-      args: positional.slice(1),
+      args: positional.slice(1).map(tokenText),
+      dynamicArgs,
+      dynamicInput,
       context: flag(rest, '--context'),
       kubeconfig: flag(rest, '--kubeconfig'),
       // --server/--token bypass the kubeconfig entirely; any context the
       // resolver reads would describe the wrong cluster, so report none.
       serverOverride: flag(rest, '--server') !== undefined || flag(rest, '--token') !== undefined,
       replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),
-      // `--dry-run` with no value is the deprecated bare form, still a dry run.
-      dryRun: rest.includes('--dry-run') ? 'client' : dryRun,
-      prune: rest.includes('--prune'),
-      force: rest.includes('--force'),
+      dryRun: dryRunValue(rest),
+      prune: rest.some((t) => t.text === '--prune'),
+      force: rest.some((t) => t.text === '--force'),
       output: outputFormat(rest),
-      template: rest.some((t) => t === '--template' || t.startsWith('--template=')),
+      template: rest.some((t) => t.text === '--template' || t.text.startsWith('--template=')),
       // `config view --raw` is boolean; `get --raw <path>` takes an API path.
-      raw: rest.some((t) => t === '--raw' || t.startsWith('--raw=')) ? (flag(rest, '--raw') ?? '') : undefined,
+      raw: hasRaw ? (rawInfo.value ?? '') : undefined,
+      rawDynamic: hasRaw && rawInfo.dynamic,
       // Inline `KUBECONFIG=... kubectl ...` overrides the ambient environment,
       // exactly as the shell would apply it.
       env,
@@ -194,7 +329,7 @@ export function parseCommand(command, binaries) {
     const bareHead = segments(tokens).some((seg) => {
       let i = 0
       while (i < seg.length && isEnvAssignment(seg[i])) i++
-      return i < seg.length && binaries.has(basename(seg[i]))
+      return i < seg.length && binaries.has(basename(seg[i].text))
     })
     if (bareHead) ambiguous = true
   }

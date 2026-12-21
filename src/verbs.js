@@ -37,9 +37,9 @@ const isSecretResource = (arg) => arg.split(',').some((r) => {
 export function revealsSecrets(inv) {
   if (inv.verb === 'config') return inv.sub === 'view' && inv.raw !== undefined
   if (inv.verb !== 'get') return false
-  if (inv.raw !== undefined && /\/secrets(\/|\?|$)/.test(inv.raw)) return true
+  if (inv.raw !== undefined && (inv.rawDynamic || /\/secrets(\/|\?|$)/.test(inv.raw))) return true
   const printsValues = inv.template || (inv.output !== undefined && !VALUELESS_OUTPUT.has(inv.output))
-  return printsValues && inv.args.some(isSecretResource)
+  return printsValues && (inv.dynamicArgs || inv.dynamicInput || inv.args.some(isSecretResource))
 }
 
 /**
