@@ -137,9 +137,11 @@ config:
 
 ## Failing closed
 
-A gate that can be talked around is worse than none. Anything unparseable — `sh -c`, command substitution, backticks, `eval`, `xargs`, an unterminated quote — is treated as a mutation: denied if the text contains an irreversible verb, asked otherwise. An unknown verb asks rather than allows.
+A gate that can be talked around is worse than none. Anything unparseable — `sh -c`, complex command substitutions, backticks, `eval`, `xargs`, an unterminated quote — is treated as a mutation: denied if the text contains an irreversible verb, asked otherwise. An unknown verb asks rather than allows.
 
 Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `kubectl --context "$ctx" get pods` is one argv word and leaves the verb and flags readable, so the command is judged normally (and a variable context is not statically known, so it counts as production). An unquoted expansion can split into several words, and an expansion in the command name, verb or flag name can change what runs, so those commands stay ambiguous. An attached `--dry-run=...` value that is dynamic or not a known dry-run mode is not treated as a dry run.
+
+A double-quoted `$(...)` substitution holding a simple, single-line command is parsed recursively, so `echo "$(kubectl config current-context)"` and other read-only substitutions are judged by their inner command; an inner delete or write keeps its verdict. Unquoted or nested substitutions, comments, `case`, subshells, arithmetic and backticks stay opaque.
 
 ## What this is not
 
@@ -149,11 +151,12 @@ defeats it by construction -- `$KUBECTL delete ...` with the name only in the
 environment, a shell alias resolved at runtime, a base64 round-trip.
 
 Indirection that still contains the literal name is caught: `K=kubectl; $K
-delete pod foo` is denied, because any `$` expansion alongside a mention of a
-guarded binary makes the command opaque, and opaque plus an irreversible verb
-is a denial. But treat the guard as a seatbelt against a confused agent, not a
-sandbox against a hostile one. If you need the stronger property, take the
-credential away rather than filtering the command.
+delete pod foo` is denied, because an unquoted `$` expansion (or an opaque
+substitution) alongside a mention of a guarded binary makes the command
+opaque, and opaque plus an irreversible verb is a denial. But treat the guard
+as a seatbelt against a confused agent, not a sandbox against a hostile one.
+If you need the stronger property, take the credential away rather than
+filtering the command.
 
 ## Limitations
 
