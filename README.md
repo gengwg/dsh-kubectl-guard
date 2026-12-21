@@ -158,7 +158,7 @@ credential away rather than filtering the command.
 ## Limitations
 
 - Only `kubectl`. helm, argocd and flux are not covered; the verb table is data, so adding them is an edit to `src/verbs.js`.
-- Pass-through wrappers (`sudo`, `time`, `nice`, `timeout`, ...) are seen through, including their value-taking options and `timeout`'s duration. A wrapper that takes a bare positional argument before the command, such as `chrt -f 10 kubectl ...` or `taskset 0x1 kubectl ...`, still ends the chain and is not gated.
+- Pass-through wrappers (`sudo`, `time`, `nice`, `timeout`, ...) are seen through, including their value-taking options and `timeout`'s duration. A wrapper that takes a bare positional argument before the command, such as `chrt -f 10 kubectl ...` or `taskset 0x1 kubectl ...`, misaligns the scan; when a guarded binary follows in that segment it is treated as ambiguous (asks or denies) rather than skipped.
 - Secret reads are recognized by the resource names on the command line. `get -f manifests/ -o yaml` prints any Secret the manifests name without asking, and so does `exec` into a pod that mounts one (though `exec` asks as a write).
 - `current-context` is read with a line-anchored regex, not a YAML parser. Unreadable or unmatched means production, so the failure direction is safe.
 - The pseudonym salt is per-process: ids are stable within a session, not across restarts.

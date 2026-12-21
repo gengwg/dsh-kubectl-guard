@@ -100,7 +100,9 @@ const SHELL_PREFIXES = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'un
 
 // Wrapper flags that consume the following token, so the value is not
 // mistaken for the command (`sudo -u root kubectl ...`). Most wrapper flags
-// take no value; this maps the value-taking ones per wrapper.
+// take no value; this maps the value-taking options from each utility's man
+// page (sudo(8), doas(1), nice(1), timeout(1), env(1), ionice(1), taskset(1),
+// chrt(1), exec(1p), time(1), stdbuf(1)).
 const WRAPPER_VALUE_FLAGS = new Map([
   ['sudo', new Set(['-u', '--user', '-g', '--group', '-C', '--close-from', '-D', '--chdir', '-p', '--prompt', '-r', '--role', '-t', '--type', '-U', '--other-user', '-h', '--host'])],
   ['doas', new Set(['-u', '-C'])],
@@ -172,6 +174,7 @@ function dryRunValue(tokens) {
   for (const tok of tokens) {
     const t = tok.text
     if (t === '--dry-run') value = 'unchanged'
+    // null marks a dynamic attached value; decide.js treats it as no dry run.
     else if (t.startsWith('--dry-run=')) value = tok.dynamic ? null : t.slice('--dry-run='.length)
   }
   return value
@@ -188,7 +191,9 @@ export function parseCommand(command, binaries) {
     new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(b)}([^A-Za-z0-9_-]|$)`).test(text))
 
   const { tokens, unterminated } = tokenize(text)
-  if (mentionsBinary && (unterminated || OPAQUE.some((re) => re.test(text)))) {
+  // Quoted parameter expansions stay readable, but an unquoted one can split
+  // into arbitrary argv words; keep those globally opaque like before.
+  if (mentionsBinary && (unterminated || tokens.some((t) => t.splittable) || OPAQUE.some((re) => re.test(text)))) {
     return { invocations: [], ambiguous: true }
   }
 
@@ -199,6 +204,7 @@ export function parseCommand(command, binaries) {
     let i = 0
     const env = {}
     let prefixUncertain = false
+    let consumedWrapper = false
     // See through shell keywords, env assignments and pass-through wrappers
     // (`sudo kubectl ...`, `time k ...`, `timeout 30 kubectl ...`). Wrapper
     // flags consume their declared values; wrappers with positional arguments
@@ -217,6 +223,7 @@ export function parseCommand(command, binaries) {
       }
       const base = basename(tok.text)
       if (tok.dynamic || tok.splittable || !WRAPPERS.has(base)) break
+      consumedWrapper = true
       i++
       const valueFlags = WRAPPER_VALUE_FLAGS.get(base) ?? new Set()
       while (i < seg.length && seg[i].text.startsWith('-')) {
@@ -243,19 +250,21 @@ export function parseCommand(command, binaries) {
       if (mentionsBinary) ambiguous = true
       continue
     }
-    if (!binaries.has(basename(head.text))) continue
+    if (!binaries.has(basename(head.text))) {
+      // A wrapper flag we do not know may have consumed the real command as
+      // its value. If a guarded binary or another dynamic word sits later in
+      // the same segment, the wrapper scan is off: treat the segment as opaque.
+      if (consumedWrapper && mentionsBinary && seg.slice(i).some((t) => binaries.has(basename(t.text)) || t.dynamic)) {
+        ambiguous = true
+      }
+      continue
+    }
 
     // pflag stops flag parsing at `--`; for exec/cp, everything after it is
     // the remote command line, not kubectl flags.
     const afterDashDash = seg.slice(i + 1)
     const dd = afterDashDash.findIndex((t) => t.text === '--')
     const rest = dd === -1 ? afterDashDash : afterDashDash.slice(0, dd)
-    // An unquoted expansion can split into multiple argv words, so it can
-    // change the verb or inject flags. Keep the whole segment ambiguous.
-    if (seg.some((t) => t.splittable)) {
-      ambiguous = true
-      continue
-    }
     const positional = []
     let dynamicArgs = false
     let dynamicInput = false
@@ -293,6 +302,7 @@ export function parseCommand(command, binaries) {
     const sub = subTok?.text
 
     const replicasRaw = flag(rest, '--replicas')
+    const replicas = replicasRaw === undefined ? undefined : Number(replicasRaw)
     const rawInfo = flagInfo(rest, '--raw')
     const hasRaw = rest.some((t) => t.text === '--raw' || t.text.startsWith('--raw='))
     invocations.push({
@@ -307,7 +317,7 @@ export function parseCommand(command, binaries) {
       // --server/--token bypass the kubeconfig entirely; any context the
       // resolver reads would describe the wrong cluster, so report none.
       serverOverride: flag(rest, '--server') !== undefined || flag(rest, '--token') !== undefined,
-      replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),
+      replicas: Number.isFinite(replicas) ? replicas : undefined,
       dryRun: dryRunValue(rest),
       prune: rest.some((t) => t.text === '--prune'),
       force: rest.some((t) => t.text === '--force'),

@@ -68,6 +68,8 @@ const cases = [
   ['attached -f manifest dump asks',  'kubectl get -f"$FILE" -o yaml',         'ask'],
   ['quoted output format asks',       'kubectl get secret db -o "$FMT"',        'ask'],
   ['quoted raw path asks',            'kubectl get --raw "$PATH"',              'ask'],
+  ['last static --raw wins',          'kubectl get --raw "$PATH" --raw /healthz', 'allow'],
+  ['last dynamic --raw asks',         'kubectl get --raw /healthz --raw "$PATH"', 'ask'],
   ['dynamic --dry-run is not a dry run', 'kubectl apply -f d.yaml --dry-run="$D"', 'ask'],
   ['unknown --dry-run value is not a dry run', 'kubectl apply -f d.yaml --dry-run=bogus', 'ask'],
   ['bare --dry-run is a dry run',     'kubectl apply --dry-run -f d.yaml',      'allow'],
@@ -77,6 +79,7 @@ const cases = [
   ['--dry-run=false is not a dry run','kubectl apply -f d.yaml --dry-run=false','ask'],
   ['bare --dry-run keeps its operand positional', 'kubectl apply -f d.yaml --dry-run "$MODE"', 'allow'],
   ['dynamic auth subcommand asks',    'kubectl auth "$SUB"',                    'ask'],
+  ['dynamic replicas asks',           'kubectl scale deploy/web --replicas="$R"', 'ask'],
   ['unquoted expansion stays opaque', 'kubectl get pods -n $NS',                'ask'],
   ['quoted KUBECONFIG delete denies', 'KUBECONFIG="$KC" kubectl delete pod x',  'deny'],
   ['loop over quoted contexts reads', 'for ctx in alpha-prod beta-prod; do kubectl --context "$ctx" get pods; done', 'allow'],
@@ -106,6 +109,9 @@ const cases = [
   ['then delete denies',              'if true; then kubectl delete pod x; fi', 'deny'],
   ['env wrapper delete denies',       'env FOO=bar kubectl delete pod x',     'deny'],
   ['env -S command string is opaque', "env -S 'kubectl delete pod x'",       'deny'],
+  ['unknown wrapper option value denies', 'sudo -X val kubectl delete pod x', 'deny'],
+  ['unknown wrapper option read asks', 'sudo -X val kubectl get pods',       'ask'],
+  ['unknown wrapper option on non-kubectl stays allow', 'sudo -X val ls',    'allow'],
   // Command output goes to the model provider, so reads that print secret
   // values or raw kubeconfig credentials ask outside local contexts.
   ['secret values ask',               'kubectl get secret db -o yaml',        'ask'],
