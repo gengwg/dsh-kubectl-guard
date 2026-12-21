@@ -4,6 +4,8 @@
 // cannot confidently read is reported as ambiguous, and the caller treats
 // ambiguity as a mutation.
 
+// `$(...)` is handled structurally in tokenize(): simple quoted substitutions
+// are parsed recursively and unclear forms are marked opaque there.
 const OPAQUE = [/`/, /\beval\b/, /\bxargs\b/, /(^|\s)(ba)?sh\s+-c\b/]
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
@@ -150,8 +152,18 @@ const basename = (p) => p.split('/').pop() ?? p
 const isEnvAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t.text)
 const tokenText = (t) => t.text
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const mentionsGuarded = (text, binaries) => [...binaries].some((b) =>
-  new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(b)}([^A-Za-z0-9_-]|$)`).test(text))
+const guardedPatterns = new Map()
+const mentionsGuarded = (text, binaries) => {
+  for (const binary of binaries) {
+    let pattern = guardedPatterns.get(binary)
+    if (pattern === undefined) {
+      pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(binary)}([^A-Za-z0-9_-]|$)`)
+      guardedPatterns.set(binary, pattern)
+    }
+    if (pattern.test(text)) return true
+  }
+  return false
+}
 
 /** Split `--flag=value`, `-fvalue` or a bare flag name from a token. */
 function splitFlagToken(tok, valueFlags) {
@@ -258,7 +270,11 @@ function dryRunValue(tokens) {
  * @param {Set<string>} binaries guarded binary basenames, e.g. kubectl, k
  * @returns {{invocations: object[], ambiguous: boolean}}
  */
-export function parseCommand(command, binaries, depth = 0) {
+export function parseCommand(command, binaries) {
+  return parseAt(command, binaries, 0)
+}
+
+function parseAt(command, binaries, depth) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
   if (depth > 8) return { invocations: [], ambiguous: true }
   const text = String(command ?? '')
@@ -416,7 +432,7 @@ export function parseCommand(command, binaries, depth = 0) {
   // a read-only substitution is safe, while one that mutates inherits its
   // verdict. Unquoted or nested substitutions stayed opaque above.
   for (const inner of substitutions) {
-    const nested = parseCommand(inner, binaries, depth + 1)
+    const nested = parseAt(inner, binaries, depth + 1)
     invocations.push(...nested.invocations)
     // A binary mentioned inside a substitution that still yielded no
     // invocation means the inner parser missed a wrapper or shell construct.
