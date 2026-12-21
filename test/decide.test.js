@@ -77,6 +77,8 @@ const cases = [
   ['last bare --dry-run wins over none', 'kubectl apply -f d.yaml --dry-run=none --dry-run', 'allow'],
   ['--dry-run=true is a dry run',     'kubectl apply -f d.yaml --dry-run=true', 'allow'],
   ['--dry-run=false is not a dry run','kubectl apply -f d.yaml --dry-run=false','ask'],
+  ['--dry-run=0 is not a dry run',    'kubectl apply -f d.yaml --dry-run=0',    'ask'],
+  ['--dry-run=unchanged is a dry run','kubectl apply -f d.yaml --dry-run=unchanged', 'allow'],
   ['bare --dry-run keeps its operand positional', 'kubectl apply -f d.yaml --dry-run "$MODE"', 'allow'],
   ['dynamic auth subcommand asks',    'kubectl auth "$SUB"',                    'ask'],
   ['dynamic replicas asks',           'kubectl scale deploy/web --replicas="$R"', 'ask'],

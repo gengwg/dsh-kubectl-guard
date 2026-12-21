@@ -121,14 +121,10 @@ const WRAPPER_POSITIONALS = new Map([['timeout', 1]])
 
 /**
  * Read `--flag value` or `--flag=value` from a token list. pflag applies the
- * LAST occurrence of a repeated flag, so we keep scanning: reading the first
- * would let `--dry-run=client --dry-run=none` pass as a dry run.
+ * LAST occurrence of a repeated flag, so we keep scanning. `dynamic` reports
+ * whether the final value came from a shell expansion.
  */
 function flag(tokens, name) {
-  return flagInfo(tokens, name).value
-}
-
-function flagInfo(tokens, name) {
   let value
   let dynamic = false
   for (let i = 0; i < tokens.length; i++) {
@@ -167,15 +163,19 @@ function outputFormat(tokens) {
 /**
  * `--dry-run` is a string flag with a pflag NoOptDefVal: a bare `--dry-run`
  * never consumes the next token and means client-side dry-run; only the
- * attached `--dry-run=value` form sets a mode. Last occurrence wins.
+ * attached `--dry-run=value` form sets a mode. Last occurrence wins. Known
+ * dry-run modes normalize to true; none/false/unknown/dynamic to false.
  */
+const DRY_RUN_TRUE = new Set(['client', 'server', 'unchanged', 'true', 'True', 'TRUE', 't', 'T', '1'])
+
 function dryRunValue(tokens) {
-  let value
+  let value = false
   for (const tok of tokens) {
     const t = tok.text
-    if (t === '--dry-run') value = 'unchanged'
-    // null marks a dynamic attached value; decide.js treats it as no dry run.
-    else if (t.startsWith('--dry-run=')) value = tok.dynamic ? null : t.slice('--dry-run='.length)
+    if (t === '--dry-run') value = true
+    else if (t.startsWith('--dry-run=')) {
+      value = !tok.dynamic && DRY_RUN_TRUE.has(t.slice('--dry-run='.length))
+    }
   }
   return value
 }
@@ -301,9 +301,8 @@ export function parseCommand(command, binaries) {
     const verb = verbTok.text
     const sub = subTok?.text
 
-    const replicasRaw = flag(rest, '--replicas')
-    const replicas = replicasRaw === undefined ? undefined : Number(replicasRaw)
-    const rawInfo = flagInfo(rest, '--raw')
+    const replicasRaw = flag(rest, '--replicas').value
+    const rawInfo = flag(rest, '--raw')
     const hasRaw = rest.some((t) => t.text === '--raw' || t.text.startsWith('--raw='))
     invocations.push({
       verb,
@@ -312,12 +311,13 @@ export function parseCommand(command, binaries) {
       args: positional.slice(1).map(tokenText),
       dynamicArgs,
       dynamicInput,
-      context: flag(rest, '--context'),
-      kubeconfig: flag(rest, '--kubeconfig'),
+      context: flag(rest, '--context').value,
+      kubeconfig: flag(rest, '--kubeconfig').value,
       // --server/--token bypass the kubeconfig entirely; any context the
       // resolver reads would describe the wrong cluster, so report none.
-      serverOverride: flag(rest, '--server') !== undefined || flag(rest, '--token') !== undefined,
-      replicas: Number.isFinite(replicas) ? replicas : undefined,
+      serverOverride: flag(rest, '--server').value !== undefined || flag(rest, '--token').value !== undefined,
+      // NaN for dynamic or non-numeric values; tierOf only denies an explicit 0.
+      replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),
       dryRun: dryRunValue(rest),
       prune: rest.some((t) => t.text === '--prune'),
       force: rest.some((t) => t.text === '--force'),

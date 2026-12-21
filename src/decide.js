@@ -9,10 +9,8 @@ import { label } from './redact.js'
 
 const RANK = { allow: 0, ask: 1, deny: 2 }
 
-const DRY_RUN_MODES = new Set(['client', 'server', 'unchanged', 'true', 'True', 'TRUE', 't', 'T', '1'])
-
-/** A dry run mutates nothing, so it drops to a read. Unknown values are not a dry run. */
-const isDryRun = (inv) => DRY_RUN_MODES.has(inv.dryRun)
+/** Matcher normalizes known dry-run modes to true; everything else is false. */
+const isDryRun = (inv) => inv.dryRun === true
 
 export function decide(command, cfg, env = process.env) {
   const binaries = new Set(cfg.binaries)
