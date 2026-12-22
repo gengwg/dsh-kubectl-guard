@@ -164,6 +164,7 @@ const cases = [
   ['eval and xargs words in grep are inert', "grep -n -e 'eval xargs' -e 'kubectl delete' README.md", 'allow'],
   ['shell -c date with mention elsewhere', "grep -n 'kubectl' README.md; bash -c date", 'allow'],
   ['command -v query does not execute', 'type -a kubectl; command -v kubectl; ls -la "$(command -v kubectl)"', 'allow'],
+  ['command -v query with another mention stays cautious', 'echo "$(command -v kubectl; echo kubectl)"', 'ask'],
   ['command wrapper still executes', 'command kubectl delete pod x', 'deny'],
   // Pass-through wrappers are seen through.
   ['sudo delete denies',              'sudo kubectl delete pod x',            'deny'],

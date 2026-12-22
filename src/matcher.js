@@ -201,7 +201,11 @@ function segmentsWithOperators(tokens) {
 
 const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
 const ARRAY_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}$/
+// A tracked array assignment must stand alone as a statement (start or end,
+// `;`, newline); other separators could run or skip it in another context.
 const ARRAY_SAFE_SEPARATOR = (op) => op === null || op === ';' || op === '\n'
+// Shell keywords and builtins that change control flow or can mutate shell
+// state in an array context. Command wrappers are resolved after expansion.
 const ARRAY_DISALLOWED_WORDS = new Set([
   'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done',
   'case', 'esac', 'select', 'function', '{', '}', '!', 'coproc',
@@ -419,7 +423,7 @@ export function parseCommand(command, binaries) {
 
 function parseAt(command, binaries, depth, inheritedMention) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
-  if (depth > 8) return { invocations: [], ambiguous: true, hadQuery: false }
+  if (depth > 8) return { invocations: [], ambiguous: true, unresolvedMention: false }
   const text = String(command ?? '')
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
@@ -428,12 +432,12 @@ function parseAt(command, binaries, depth, inheritedMention) {
   // backticks) and unquoted substitutions outside assignment position fail
   // closed.
   if (mentionsBinary && (unterminated || opaque || unquotedSubstitutions.length > 0)) {
-    return { invocations: [], ambiguous: true, hadQuery: false }
+    return { invocations: [], ambiguous: true, unresolvedMention: false }
   }
 
   const invocations = []
   let ambiguous = false
-  let hadQuery = false
+  let unresolvedMention = false
   const segmentList = segmentsWithOperators(tokens)
   let arrays = arraysAllowed(tokens, segmentList) ? new Map() : null
 
@@ -441,6 +445,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (arrays !== null) {
       const array = readArrayAssignment(rawSeg)
       if (array !== null) {
+        if (rawSeg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
         if (ARRAY_SAFE_SEPARATOR(before) && ARRAY_SAFE_SEPARATOR(after)) arrays.set(array.name, array.elements)
         else arrays = null
         continue
@@ -494,7 +499,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
         i++
       }
     }
-    if (queryOnly) { hadQuery = true; continue }
+    if (queryOnly) continue
+    if (seg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
     const head = seg[i]
     if (prefixUncertain && mentionsBinary) {
       ambiguous = true
@@ -615,7 +621,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     invocations.push(...nested.invocations)
     // A binary mentioned inside a substitution that still yielded no
     // invocation means the inner parser missed a wrapper or shell construct.
-    if (nested.ambiguous || (nested.invocations.length === 0 && !nested.hadQuery && mentionsGuarded(inner, binaries))) ambiguous = true
+    if (nested.ambiguous || (nested.invocations.length === 0 && nested.unresolvedMention)) ambiguous = true
   }
 
   // A bare binary token as a segment head that yielded no invocation is
@@ -629,5 +635,5 @@ function parseAt(command, binaries, depth, inheritedMention) {
     })
     if (bareHead) ambiguous = true
   }
-  return { invocations, ambiguous, hadQuery }
+  return { invocations, ambiguous, unresolvedMention }
 }
