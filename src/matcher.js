@@ -265,6 +265,8 @@ function expandArrayReferences(seg, arrays) {
 
 function arraysAllowed(tokens, segmentList) {
   for (const t of tokens) {
+    // Pipes are fine for ordinary references (external stages do not mutate
+    // shell state); standalone array assignments still reject them below.
     if (OPERATORS.has(t.text) && t.text !== ';' && t.text !== '\n' && t.text !== '|') return false
   }
   for (const { tokens: seg, before, after } of segmentList) {
@@ -429,7 +431,8 @@ export function parseCommand(command, binaries) {
 
 function parseAt(command, binaries, depth, inheritedMention) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
-  if (depth > 8) return { invocations: [], ambiguous: true, unresolvedMention: false }
+  const failClosed = () => ({ invocations: [], ambiguous: true, unresolvedMention: false })
+  if (depth > 8) return failClosed()
   const text = String(command ?? '')
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
@@ -438,7 +441,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
   // backticks) and unquoted substitutions outside assignment position fail
   // closed.
   if (mentionsBinary && (unterminated || opaque || unquotedSubstitutions.length > 0)) {
-    return { invocations: [], ambiguous: true, unresolvedMention: false }
+    return failClosed()
   }
 
   const invocations = []
@@ -554,7 +557,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     }
     // An unquoted expansion in a guarded command can split into extra argv
     // words, so keep the segment ambiguous instead of trusting its verb.
-    if (seg.some((t) => t.splittable)) {
+    if (seg.some((t) => t.splittable || (t.dynamic && /\$\{[^}]*\[@\]\}/.test(t.text)))) {
       ambiguous = true
       continue
     }

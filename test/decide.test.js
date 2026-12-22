@@ -114,6 +114,8 @@ const cases = [
   ['array element reassignment not trusted', 'C=(get); C[0]=delete; kubectl "${C[@]}" pod x', 'deny'],
   ['array scalar reassignment not trusted', 'C=(get); C=delete; kubectl "${C[@]}" pod x', 'deny'],
   ['array append not trusted', 'C=(get); C+=(delete); kubectl "${C[@]}" pod x', 'deny'],
+  ['unknown array reference in guarded segment asks', 'kubectl get pods "${C[@]}"', 'ask'],
+  ['control-flow array cannot hide context flag', 'if true; then C=(--context admin@prod); fi; kubectl --context minikube delete pod x "${C[@]}"', 'deny'],
   ['substitution in verb stays ambiguous', 'kubectl $(echo delete) pod x',      'deny'],
   ['unquoted substitution stays opaque', 'echo $(kubectl get pods)',            'ask'],
   ['unquoted expansion inside substitution stays opaque', 'echo "$(kubectl get pods -n $NS)"', 'ask'],
