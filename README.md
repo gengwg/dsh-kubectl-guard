@@ -143,6 +143,8 @@ Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `
 
 A double-quoted `$(...)` substitution holding a simple, single-line command is parsed recursively, so `echo "$(kubectl config current-context)"` and other read-only substitutions are judged by their inner command; an inner delete or write keeps its verdict. A simple unquoted `$(...)` in assignment position is parsed the same way. Other unquoted or nested substitutions, comments, `case`, subshells, arithmetic and active backticks stay opaque.
 
+A quoted array reference (`"${FLAGS[@]}"`) is expanded when the array was assigned as a literal standalone assignment earlier in the same straight-line command, and the resulting invocation is still judged by its verb and flags. Unquoted array references, and arrays whose elements contain unquoted expansions, stay ambiguous. Control flow, a pipeline or background operator on the assignment, shell functions and commands that can mutate shell state (`unset`, `read`, `set`, `eval`, `source`, and the like) disable that expansion, leaving the reference ambiguous. `command -v <binary>` and `command -V <binary>` only print a command path, so they are not treated as executing the guarded binary.
+
 ## What this is not
 
 This gates a cooperative agent, not an adversary. It reads the command string

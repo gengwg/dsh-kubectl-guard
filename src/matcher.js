@@ -65,7 +65,17 @@ function tokenize(text) {
   let splittable = false
   let dynamicAt = -1
   let redirTail = false
+  // Lifetimes: `unquotedParen` belongs to the current word, is copied into the
+  // token, and is cleared by push(). `atCommandStart` starts true, survives
+  // assignments and redirections in push(), and is restored by operator().
+  // `inArray` spans tokens from `NAME=(` to its closing `)` or an operator.
   let atCommandStart = true
+  // Expansions inside an array literal are word-split, so they are not safe
+  // assignment values.
+  let inArray = false
+  // Set on an unquoted `(` or `)` in the current word; quoted parens in
+  // arguments stay literal. Tracks syntax the parser cannot safely guess.
+  let unquotedParen = false
   // A word in assignment position (`X=...`) is not word-split. The same text
   // after a command name is an ordinary argument and still splits.
   const assignmentWord = () => atCommandStart && isAssignmentWord(current)
@@ -78,18 +88,20 @@ function tokenize(text) {
     if (current !== '') {
       const assignment = atCommandStart && isAssignmentWord(current)
       if (atCommandStart && !assignment && redirection(current) === null) atCommandStart = false
-      tokens.push({ text: current, dynamic, splittable, dynamicAt })
+      tokens.push({ text: current, dynamic, splittable, dynamicAt, unquotedParen })
       current = ''
       dynamic = false
       splittable = false
       dynamicAt = -1
+      unquotedParen = false
     }
     redirTail = false
   }
   const operator = (text) => {
-    tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1 })
+    tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1, unquotedParen: false })
     redirTail = false
     atCommandStart = true
+    inArray = false
   }
 
   for (let i = 0; i < text.length; i++) {
@@ -126,16 +138,22 @@ function tokenize(text) {
       const sub = scanSubstitution(text, i)
       if (sub === null) { opaque = true; noteExpansion(); current += ch; redirTail = false; continue }
       const assignment = assignmentWord()
-      noteExpansion(!assignment)
+      const safeAssignment = assignment && !inArray
+      noteExpansion(!safeAssignment)
       current += '$()'
       redirTail = false
       if (!sub.simple) opaque = true
-      else if (assignment) substitutions.push(sub.inner)
+      else if (safeAssignment) substitutions.push(sub.inner)
       else unquotedSubstitutions.push(sub.inner)
       i = sub.end
       continue
     }
     if (ch === ' ' || ch === '\t') { push(); continue }
+    if (ch === '(' || ch === ')') {
+      unquotedParen = true
+      if (ch === '(' && atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=$/.test(current)) inArray = true
+      else if (ch === ')' && inArray) inArray = false
+    }
     const pending = text.slice(i, i + 2)
     if (OPERATORS.has(pending)) { push(); operator(pending); i++; continue }
     // `>&`, `<&`, `&>` and `>|` are redirections, not `&`/`|` operators.
@@ -146,7 +164,7 @@ function tokenize(text) {
       continue
     }
     if (OPERATORS.has(ch)) { push(); operator(ch); continue }
-    if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion(!assignmentWord())
+    if (ch === '$' && isExpansionStart(text[i + 1])) noteExpansion(!assignmentWord() || inArray)
     current += ch
     redirTail = ch === '>' || ch === '<'
   }
@@ -162,6 +180,116 @@ function segments(tokens) {
     else out[out.length - 1].push(t)
   }
   return out.filter((s) => s.length > 0)
+}
+
+/** Segments with the operators immediately before and after each one. */
+function segmentsWithOperators(tokens) {
+  const out = []
+  let seg = []
+  let before = null
+  for (const t of tokens) {
+    if (OPERATORS.has(t.text)) {
+      if (seg.length > 0) {
+        out.push({ tokens: seg, before, after: t.text })
+        seg = []
+      }
+      before = t.text
+    } else {
+      seg.push(t)
+    }
+  }
+  if (seg.length > 0) out.push({ tokens: seg, before, after: null })
+  return out
+}
+
+const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
+const ARRAY_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}$/
+// A tracked array assignment must stand alone as a statement (start or end,
+// `;`, newline); other separators could run or skip it in another context.
+const ARRAY_SAFE_SEPARATOR = (op) => op === null || op === ';' || op === '\n'
+// Shell keywords and builtins that change control flow or can mutate shell
+// state in an array context. Command wrappers are resolved after expansion.
+const ARRAY_DISALLOWED_WORDS = new Set([
+  'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done',
+  'case', 'esac', 'select', 'function', '{', '}', '!', 'coproc',
+  'unset', 'read', 'readarray', 'mapfile', 'declare', 'typeset', 'local',
+  'export', 'readonly', 'set', 'shopt', 'source', '.', 'eval', 'trap', 'let',
+  'alias', 'printf', 'getopts', 'hash', 'builtin', 'command',
+])
+
+/**
+ * Read a standalone literal array assignment (`C=(--context x)`). Returns
+ * null for anything else, so the caller falls back to normal parsing.
+ */
+function readArrayAssignment(seg) {
+  if (seg.length === 0) return null
+  const first = seg[0]
+  const match = ARRAY_ASSIGNMENT.exec(first.text)
+  if (match === null) return null
+  if (seg.length === 1) {
+    if (!first.text.endsWith(')')) return null
+  } else if (first.text.endsWith(')') || !seg[seg.length - 1].text.endsWith(')')) {
+    return null
+  }
+  const elements = []
+  for (let i = 0; i < seg.length; i++) {
+    const tok = seg[i]
+    const start = i === 0 ? match[0].length : 0
+    const end = i === seg.length - 1 ? tok.text.length - 1 : tok.text.length
+    const text = tok.text.slice(start, end)
+    if (text === '') {
+      if (seg.length === 1) return { name: match[1], elements }
+      if (i === 0 || i === seg.length - 1) continue
+      // Tokenizer never emits an interior empty word. Reject this as a
+      // literal array; arraysAllowed() sees its unquoted parens and disables
+      // array expansion, so guarded references later stay ambiguous.
+      return null
+    }
+    const dynamicAt = tok.dynamic ? Math.max(0, tok.dynamicAt - start) : -1
+    elements.push({ ...tok, text, dynamicAt })
+  }
+  return { name: match[1], elements }
+}
+
+/** Replace a quoted `${C[@]}` reference with the array's known literal words. */
+function expandArrayReferences(seg, arrays) {
+  const out = []
+  for (const tok of seg) {
+    const match = tok.dynamic && !tok.splittable ? ARRAY_REFERENCE.exec(tok.text) : null
+    const elements = match === null ? undefined : arrays.get(match[1])
+    if (elements === undefined) out.push(tok)
+    else out.push(...elements)
+  }
+  return out
+}
+
+function arraysAllowed(tokens, segmentList) {
+  for (const t of tokens) {
+    // Pipes are fine for ordinary references (external stages do not mutate
+    // shell state); standalone array assignments still reject them below.
+    if (OPERATORS.has(t.text) && t.text !== ';' && t.text !== '\n' && t.text !== '|') return false
+  }
+  for (const { tokens: seg, before, after } of segmentList) {
+    if (readArrayAssignment(seg) !== null) {
+      if (!ARRAY_SAFE_SEPARATOR(before) || !ARRAY_SAFE_SEPARATOR(after)) return false
+      continue
+    }
+    for (const t of seg) {
+      if (t.unquotedParen || ARRAY_DISALLOWED_WORDS.has(t.text)) return false
+    }
+  }
+  return true
+}
+
+/** `command -v`/`-V` only prints the command path; it never executes it. */
+function commandIsQuery(seg, index) {
+  for (let i = index + 1; i < seg.length; i++) {
+    const text = seg[i].text
+    if (text === '--') return false
+    if (!text.startsWith('-')) return false
+    if (/^-[A-Za-z]*[vV][A-Za-z]*$/.test(text)) return true
+  }
+  return false
 }
 
 // Flags that consume the following token. Needed so a flag VALUE is never
@@ -303,7 +431,8 @@ export function parseCommand(command, binaries) {
 
 function parseAt(command, binaries, depth, inheritedMention) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
-  if (depth > 8) return { invocations: [], ambiguous: true }
+  const failClosed = () => ({ invocations: [], ambiguous: true, unresolvedMention: false })
+  if (depth > 8) return failClosed()
   const text = String(command ?? '')
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
@@ -312,17 +441,42 @@ function parseAt(command, binaries, depth, inheritedMention) {
   // backticks) and unquoted substitutions outside assignment position fail
   // closed.
   if (mentionsBinary && (unterminated || opaque || unquotedSubstitutions.length > 0)) {
-    return { invocations: [], ambiguous: true }
+    return failClosed()
   }
 
   const invocations = []
   let ambiguous = false
+  let unresolvedMention = false
+  const segmentList = segmentsWithOperators(tokens)
+  let arrays = arraysAllowed(tokens, segmentList) ? new Map() : null
 
-  for (const seg of segments(tokens)) {
+  for (const { tokens: rawSeg, before, after } of segmentList) {
+    if (arrays !== null) {
+      const array = readArrayAssignment(rawSeg)
+      if (array !== null) {
+        if (rawSeg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
+        if (ARRAY_SAFE_SEPARATOR(before) && ARRAY_SAFE_SEPARATOR(after)) arrays.set(array.name, array.elements)
+        // A non-standalone assignment (pipeline, background) means the
+        // tracking model no longer matches; stop trusting arrays globally.
+        else arrays = null
+        continue
+      }
+      if (rawSeg.some((t) => {
+        const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/.exec(t.text)
+        return match !== null && arrays.has(match[1])
+      })) {
+        // Scalar, element or append assignment to a tracked array: disable
+        // tracking globally for the rest of the command rather than reuse
+        // stale elements.
+        arrays = null
+      }
+    }
+    const seg = arrays === null ? rawSeg : expandArrayReferences(rawSeg, arrays)
     let i = 0
     const env = {}
     let prefixUncertain = false
     let consumedWrapper = false
+    let queryOnly = false
     // See through shell keywords, env assignments and pass-through wrappers
     // (`sudo kubectl ...`, `time k ...`, `timeout 30 kubectl ...`). Wrapper
     // flags consume their declared values; wrappers with positional arguments
@@ -347,6 +501,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
       }
       const base = basename(tok.text)
       if (tok.dynamic || tok.splittable || !WRAPPERS.has(base)) break
+      if (base === 'command' && commandIsQuery(seg, i)) { queryOnly = true; break }
       consumedWrapper = true
       i++
       const valueFlags = WRAPPER_VALUE_FLAGS.get(base) ?? new Set()
@@ -364,6 +519,11 @@ function parseAt(command, binaries, depth, inheritedMention) {
         i++
       }
     }
+    // A command -v/-V segment never executes its arguments, so its guarded
+    // mentions are accounted for here rather than left in unresolvedMention;
+    // execution after a separator is a separate segment and is still inspected.
+    if (queryOnly) continue
+    if (seg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
     const head = seg[i]
     if (prefixUncertain && mentionsBinary) {
       ambiguous = true
@@ -397,7 +557,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     }
     // An unquoted expansion in a guarded command can split into extra argv
     // words, so keep the segment ambiguous instead of trusting its verb.
-    if (seg.some((t) => t.splittable)) {
+    if (seg.some((t) => t.splittable || (t.dynamic && /\$\{[^}]*\[@\]\}/.test(t.text)))) {
       ambiguous = true
       continue
     }
@@ -482,9 +642,9 @@ function parseAt(command, binaries, depth, inheritedMention) {
   for (const inner of substitutions) {
     const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
     invocations.push(...nested.invocations)
-    // A binary mentioned inside a substitution that still yielded no
-    // invocation means the inner parser missed a wrapper or shell construct.
-    if (nested.ambiguous || (nested.invocations.length === 0 && mentionsGuarded(inner, binaries))) ambiguous = true
+    // A nested parse with no invocation defers to its own unresolvedMention
+    // signal; query-only segments (`command -v`) leave it false.
+    if (nested.ambiguous || (nested.invocations.length === 0 && nested.unresolvedMention)) ambiguous = true
   }
 
   // A bare binary token as a segment head that yielded no invocation is
@@ -498,5 +658,5 @@ function parseAt(command, binaries, depth, inheritedMention) {
     })
     if (bareHead) ambiguous = true
   }
-  return { invocations, ambiguous }
+  return { invocations, ambiguous, unresolvedMention }
 }
