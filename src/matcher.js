@@ -66,7 +66,12 @@ function tokenize(text) {
   let dynamicAt = -1
   let redirTail = false
   let atCommandStart = true
+  // `inArray` is true between `NAME=(` and its closing `)` (or an operator).
+  // Expansions inside an array literal are word-split, so they are not treated
+  // as safe assignment values.
   let inArray = false
+  // Set on an unquoted `(` or `)` in the current word; quoted parens in
+  // arguments stay literal. Tracks syntax the parser cannot safely guess.
   let unquotedParen = false
   // A word in assignment position (`X=...`) is not word-split. The same text
   // after a command name is an ordinary argument and still splits.
