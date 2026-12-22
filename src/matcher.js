@@ -65,13 +65,13 @@ function tokenize(text) {
   let splittable = false
   let dynamicAt = -1
   let redirTail = false
-  // Reset rules: push() copies and clears `unquotedParen`, leaves
-  // `atCommandStart` true through assignments and redirections, and operator()
-  // resets `atCommandStart` and clears `inArray`.
+  // Lifetimes: `unquotedParen` belongs to the current word, is copied into the
+  // token, and is cleared by push(). `atCommandStart` starts true, survives
+  // assignments and redirections in push(), and is restored by operator().
+  // `inArray` spans tokens from `NAME=(` to its closing `)` or an operator.
   let atCommandStart = true
-  // `inArray` is true between `NAME=(` and its closing `)` (or an operator).
-  // Expansions inside an array literal are word-split, so they are not treated
-  // as safe assignment values.
+  // Expansions inside an array literal are word-split, so they are not safe
+  // assignment values.
   let inArray = false
   // Set on an unquoted `(` or `)` in the current word; quoted parens in
   // arguments stay literal. Tracks syntax the parser cannot safely guess.
