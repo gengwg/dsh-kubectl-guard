@@ -237,6 +237,9 @@ function readArrayAssignment(seg) {
     if (text === '') {
       if (seg.length === 1) return { name: match[1], elements }
       if (i === 0 || i === seg.length - 1) continue
+      // Tokenizer never emits an interior empty word. Reject this as a
+      // literal array; arraysAllowed() sees its unquoted parens and disables
+      // array expansion, so guarded references later stay ambiguous.
       return null
     }
     const dynamicAt = tok.dynamic ? Math.max(0, tok.dynamicAt - start) : -1
@@ -499,6 +502,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
         i++
       }
     }
+    // A command -v/-V segment never executes its arguments; execution after
+    // a separator is a separate segment and is still inspected.
     if (queryOnly) continue
     if (seg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
     const head = seg[i]
@@ -619,8 +624,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
   for (const inner of substitutions) {
     const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
     invocations.push(...nested.invocations)
-    // A binary mentioned inside a substitution that still yielded no
-    // invocation means the inner parser missed a wrapper or shell construct.
+    // A nested parse with no invocation defers to its own unresolvedMention
+    // signal; query-only segments (`command -v`) leave it false.
     if (nested.ambiguous || (nested.invocations.length === 0 && nested.unresolvedMention)) ambiguous = true
   }
 
