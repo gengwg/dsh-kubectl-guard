@@ -450,8 +450,19 @@ function parseAt(command, binaries, depth, inheritedMention) {
       if (array !== null) {
         if (rawSeg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
         if (ARRAY_SAFE_SEPARATOR(before) && ARRAY_SAFE_SEPARATOR(after)) arrays.set(array.name, array.elements)
+        // A non-standalone assignment (pipeline, background) means the
+        // tracking model no longer matches; stop trusting arrays globally.
         else arrays = null
         continue
+      }
+      if (rawSeg.some((t) => {
+        const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/.exec(t.text)
+        return match !== null && arrays.has(match[1])
+      })) {
+        // Scalar, element or append assignment to a tracked array: disable
+        // tracking globally for the rest of the command rather than reuse
+        // stale elements.
+        arrays = null
       }
     }
     const seg = arrays === null ? rawSeg : expandArrayReferences(rawSeg, arrays)
@@ -502,8 +513,9 @@ function parseAt(command, binaries, depth, inheritedMention) {
         i++
       }
     }
-    // A command -v/-V segment never executes its arguments; execution after
-    // a separator is a separate segment and is still inspected.
+    // A command -v/-V segment never executes its arguments, so its guarded
+    // mentions are accounted for here rather than left in unresolvedMention;
+    // execution after a separator is a separate segment and is still inspected.
     if (queryOnly) continue
     if (seg.some((t) => mentionsGuarded(t.text, binaries))) unresolvedMention = true
     const head = seg[i]
