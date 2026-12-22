@@ -65,6 +65,9 @@ function tokenize(text) {
   let splittable = false
   let dynamicAt = -1
   let redirTail = false
+  // Reset rules: push() copies and clears `unquotedParen`, leaves
+  // `atCommandStart` true through assignments and redirections, and operator()
+  // resets `atCommandStart` and clears `inArray`.
   let atCommandStart = true
   // `inArray` is true between `NAME=(` and its closing `)` (or an operator).
   // Expansions inside an array literal are word-split, so they are not treated
