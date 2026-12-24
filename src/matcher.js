@@ -197,10 +197,11 @@ function tokenize(text) {
     if (ch === '$' && text[i + 1] === '{') braces++
     else if (ch === '}' && braces > 0) { braces--; current += ch; redirTail = false; continue }
     if (ch === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i - 1] !== '<') {
-      const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|([^\s;&|<>()'"]+))/.exec(text.slice(i))
+      const m = /^<<(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s;&|<>()'"\\])+)/.exec(text.slice(i))
       if (m) {
         push()
-        pending.push({ delim: m[2] ?? m[3] ?? m[4].replace(/\\/g, ''), tabs: m[1] === '-', live: m[4] !== undefined && !m[4].includes('\\') })
+        // Any quoting in the delimiter makes the body literal.
+        pending.push({ delim: m[2].replace(/['"\\]/g, ''), tabs: m[1] === '-', live: !/['"\\]/.test(m[2]) })
         i += m[0].length - 1
         continue
       }
@@ -466,8 +467,18 @@ const INERT = new Set([
   'yum', 'pacman', 'brew', 'pip', 'pgrep', 'pkill', 'ps', 'case', 'for', 'select', 'true', 'false', ':', 'complete',
 ])
 // awk only runs a command through system() or a pipe inside its program.
-const isInert = (base, argTexts) => INERT.has(base) || findIsInert(base, argTexts) ||
+const isInert = (base, argTexts) => (INERT.has(base) && !runsArguments(base, argTexts)) || findIsInert(base, argTexts) ||
   (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
+// The arguments with which git and GNU sed start a shell command.
+function runsArguments(base, argTexts) {
+  if (base === 'sed') return argTexts.some((t) => /(?:^|[0-9$;{}/,])\s*e\s+\S/.test(t))
+  if (base !== 'git') return false
+  // `-c alias.x=!cmd`, `-c core.pager=cmd` and the like; `-c user.name=x` is data.
+  return argTexts.some((t, i) => argTexts[i - 1] === '-c' && /^(?:alias\.|[^=]*(?:pager|editor|command|external|helper|textconv|program|hookspath|cmd)[^=]*=)/i.test(t)) ||
+    (argTexts.includes('submodule') && argTexts.includes('foreach')) ||
+    (argTexts.includes('bisect') && argTexts.includes('run')) ||
+    (argTexts.includes('rebase') && argTexts.some((t) => /^(?:-x|--exec(?:=|$))/.test(t)))
+}
 // find is as harmless as what it runs.
 function findIsInert(base, argTexts) {
   if (base !== 'find') return false
@@ -717,7 +728,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (['export', 'declare', 'typeset', 'readonly', 'local', 'unset'].includes(headBase) &&
       argTexts.some((t) => /^KUBECONFIG(\+?=|$)/.test(t))) retargeted = true
     if (isRetarget(headBase, argTexts)) retargeted = true
-    if (isLocalShell(headBase) && !sudo) shellReads = true
+    if (isLocalShell(headBase) && !sudo && env.KUBECONFIG === undefined) shellReads = true
     else if (INTERPRETER.test(headBase)) interpreterReads = true
     else if (!binaries.has(headBase) && !isInert(headBase, argTexts)) unknownReads = true
     if (SHELLS.has(headBase) && mentionsBinary && argTexts.some((t) => t.includes(PROCESS_SUBSTITUTION))) { ambiguous = true; continue }
@@ -809,7 +820,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
       kubeconfig: flag(rest, '--kubeconfig').value,
       // --server/--token bypass the kubeconfig entirely; any context the
       // resolver reads would describe the wrong cluster, so report none.
-      serverOverride: ['--server', '-s', '--token', '--cluster'].some((f) => flag(rest, f).value !== undefined),
+      serverOverride: ['--server', '-s', '--token', '--cluster'].some((f) => flag(rest, f).value !== undefined) ||
+        rest.some((t) => /^-s./.test(t.text)),
       contextUnknown: retargeted || sudo,
       // NaN for dynamic or non-numeric values; tierOf only denies an explicit 0.
       replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),

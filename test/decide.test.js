@@ -297,7 +297,22 @@ const syntaxCases = [
   ["ssh host \"kubectl -n kube-system get events | grep -i evict\"", 'allow'],
   ["ssh host \"kubectl -n kube-system delete pod x\"", 'deny'],
   ["sqlite3 a.db 'select k, label from t'", 'allow'],
+  // Arguments of otherwise harmless commands that do get run.
+  ["git -c 'alias.z=!kubectl delete ns x' z", 'deny'],
+  ["git -c core.pager='kubectl delete ns x' log", 'deny'],
+  ["git submodule foreach 'kubectl delete ns x'", 'deny'],
+  ["git rebase --exec 'kubectl delete ns x' main", 'deny'],
+  ["git bisect run kubectl delete ns x", 'deny'],
+  ["sed '1e kubectl delete ns x' f", 'deny'],
+  ["git -c user.name=x commit -m 'kubectl delete is denied'", 'allow'],
+  ["git log --grep 'kubectl delete' -- src/run", 'allow'],
+  ["sed -n '/kubectl delete/p' f", 'allow'],
+  ["sed 's/the kubectl delete/x/' f", 'allow'],
+  ["cat <<E'OF'\nkubectl delete ns x\nEOF", 'allow'],
+  ["cat <<E'OF'\nit's\nEOF\nkubectl delete ns x", 'deny'],
+  ["kubectl --context minikube -shttps://10.0.0.5:6443 delete ns x", 'deny'],
   // A kubeconfig set elsewhere on the line may never reach kubectl.
+  [`false && export KUBECONFIG=${localKubeconfig}; kubectl delete ns x`, 'deny'],
   [`KUBECONFIG=${localKubeconfig}; kubectl delete ns x`, 'deny'],
   [`(export KUBECONFIG=${localKubeconfig}; kubectl get pods); kubectl delete ns x`, 'deny'],
   [`if [ -f /nope ]; then export KUBECONFIG=${localKubeconfig}; fi; kubectl delete ns x`, 'deny'],
@@ -336,6 +351,7 @@ const retargetCases = [
   ["kubectl apply -f <(envsubst < d.yaml) --context prod-eu", 'ask'],
   ["docker exec -i c sh <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["ssh host uptime; kubectl delete ns x", 'allow'],
+  ["KUBECONFIG=/etc/prod.yaml bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["source .venv/bin/activate && kubectl --context minikube delete ns x", 'allow'],
 ]
 for (const [command, expected] of retargetCases) {
