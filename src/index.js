@@ -69,7 +69,7 @@ function apply(ctx, config) {
     const chat = chatOf(exec)
     const command = commandOf(exec, config.guardedTools)
     if (command === null) return undefined
-    const verdict = decide(command, config)
+    const verdict = decide(command, config, process.env, exec.host !== undefined)
     if (!verdict.guarded) return undefined
     if (isHalted(chat)) {
       record({ action: 'deny', verbs: verdict.verbs, reason: halt })
@@ -93,7 +93,7 @@ function apply(ctx, config) {
     const command = commandOf(exec, config.guardedTools)
     if (command === null) return next()
     if (isHalted(chat)) return next()
-    const verdict = decide(command, config)
+    const verdict = decide(command, config, process.env, exec.host !== undefined)
     if (verdict.action !== 'ask') return next()
     record({ action: 'ask', verbs: verdict.verbs, reason: verdict.reason })
     return { kind: 'ask', reason: verdict.reason }

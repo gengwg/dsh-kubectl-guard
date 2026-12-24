@@ -12,7 +12,7 @@ const RANK = { allow: 0, ask: 1, deny: 2 }
 /** Matcher normalizes known dry-run modes to true; everything else is false. */
 const isDryRun = (inv) => inv.dryRun === true
 
-export function decide(command, cfg, env = process.env) {
+export function decide(command, cfg, env = process.env, remote = false) {
   const binaries = new Set(cfg.binaries)
   const { invocations, ambiguous } = parseCommand(command, binaries)
 
@@ -28,7 +28,7 @@ export function decide(command, cfg, env = process.env) {
   }
 
   for (const inv of invocations) {
-    const { context } = resolveContext(inv, env)
+    const { context } = resolveContext(remote ? { ...inv, remote } : inv, env)
     const tier = isDryRun(inv) ? 'read' : tierOf(inv)
 
     if (tier === 'read') {

@@ -220,6 +220,95 @@ for (const [title, command, expected] of cases) {
   })
 }
 
+// Shell syntax that used to hide a command from the parser, and lookalikes
+// that must stay readable. The command text is the title.
+const syntaxCases = [
+  ["# Don't wait\nkubectl delete ns x\n# Check it's gone", 'deny'],
+  ["cat > n.md <<'EOF'\nDon't scale this.\nEOF\nkubectl delete ns x\ncat > m.md <<'EOF'\nIt's done.\nEOF", 'deny'],
+  ["kubectl get secret db -n app \\\n  -o yaml", 'ask'],
+  ["kubectl scale deploy/web \\\n  --replicas=0", 'deny'],
+  ["(kubectl delete ns x)", 'deny'],
+  ["f() { kubectl delete pod x; }; f", 'deny'],
+  ["case \"$e\" in\n  prod) kubectl delete ns x ;;\nesac", 'deny'],
+  ["cat <(kubectl get secret db -o yaml)", 'ask'],
+  ["< d.yaml kubectl delete -f -", 'deny'],
+  ["ssh bastion 'kubectl delete ns x'", 'deny'],
+  ["find . -name '*.yaml' -exec kubectl delete -f {} \\;", 'deny'],
+  ["kubectl get pods | awk '{print \"kubectl delete pod \"$1}' | sh", 'deny'],
+  ["bash <<< \"kubectl delete pod x\"", 'deny'],
+  ["zsh -c 'kubectl delete pod x'", 'deny'],
+  ["trap 'kubectl delete pod dbg' EXIT; echo hi", 'deny'],
+  ["aws-vault exec prod -- kubectl delete pod x", 'deny'],
+  ["kubectl.exe delete pod x", 'deny'],
+  ["kubectl config view --flatten", 'ask'],
+  ["kubectl label secret db a=b --dry-run=client -o yaml", 'ask'],
+  ["kubectl --request-timeout 10s delete ns x", 'deny'],
+  ["kubectl apply --prune=true -f d.yaml", 'deny'],
+  ["kubectl replace --force=true -f d.yaml", 'deny'],
+  ["cat > runbook.md <<'EOF'\nTo remove it run:\nkubectl delete pod x\nEOF", 'allow'],
+  ["# what's failing?\nkubectl get pods", 'allow'],
+  ["kubectl get pods \\\n  -n kube-system", 'allow'],
+  ["(kubectl get pods)", 'allow'],
+  ["git commit -m \"docs: explain kubectl delete\"", 'allow'],
+  ["python3 -c 'for k in d: print(k); d.delete(k)'", 'allow'],
+  ["python3 -c \"import subprocess; subprocess.run('kubectl delete ns x', shell=True)\"", 'deny'],
+  ["node -e 'require(\"child_process\").execSync(\"kubectl delete ns x\")'", 'deny'],
+  ["awk 'BEGIN { system(\"kubectl delete ns x\") }'", 'deny'],
+  ["awk '/kubectl delete/ { print $1 }' notes.md", 'allow'],
+  ["uv run kubectl delete ns x", 'deny'],
+  ["ssh bastion k delete ns x", 'deny'],
+  ["redis-cli set k v", 'allow'],
+  ["python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"kubectl\", \"delete\", \"ns\", \"x\"])\nEOF", 'deny'],
+  ["python3 - <<'EOF'\nprint('kubectl delete ns x')\nEOF", 'allow'],
+  ["ssh bastion 'kubectl get pods'", 'allow'],
+  ["ssh bastion 'kubectl get pods; kubectl delete ns x'", 'deny'],
+  ["ssh bastion 'kubectl get secret db -o yaml'", 'ask'],
+  ["ssh bastion k --context prod delete ns x", 'deny'],
+  ["flock /tmp/l kubectl --context prod delete ns x", 'deny'],
+  ["vim kubectl.md", 'allow'],
+  ["pytest -k 'not kubectl'", 'allow'],
+  ["while read k v; do echo \"$k $v\"; done < f", 'allow'],
+  ["(( n = 1 << 2 ))\nkubectl delete ns x", 'deny'],
+  ["cat <<EOF\nnever closed\nkubectl delete ns x", 'deny'],
+  ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["cat <<'A' <<'B'\none's\nA\ntwo's\nB\nkubectl delete ns x", 'deny'],
+  ["echo a#b; kubectl delete ns x", 'deny'],
+  ["echo done # kubectl delete ns x", 'allow'],
+  ["ls {a,b}; kubectl get pods", 'allow'],
+  ["kubectl get pods | xargs -I {} echo {}", 'ask'],
+]
+for (const [command, expected] of syntaxCases) {
+  test(`production: ${JSON.stringify(command)}`, () => {
+    _clearCache()
+    assert.equal(decide(command, cfg, env).action, expected)
+  })
+}
+
+// The current context is local, but the command goes somewhere else.
+const retargetCases = [
+  ["kubectl delete ns x \\\n  --context prod-eu", 'deny'],
+  ["export KUBECONFIG=/etc/prod.yaml && kubectl delete ns x", 'deny'],
+  ["unset KUBECONFIG; kubectl delete ns x", 'deny'],
+  ["kubectx prod-eu && kubectl delete ns x", 'deny'],
+  ["sudo kubectl delete ns x", 'deny'],
+  ["kubectl --cluster prod-eu delete ns x", 'deny'],
+  ["kubectl -s https://10.0.0.5:6443 delete ns x", 'deny'],
+  ["kubectl delete ns x", 'allow'],
+  ["ssh prod-bastion <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["sudo bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'allow'],
+  ["KUBECONFIG=./other.yaml kubectl delete ns x", 'deny'],
+  ["source .venv/bin/activate && kubectl --context minikube delete ns x", 'allow'],
+]
+const localKubeconfig = join(dir, 'local-config')
+writeFileSync(localKubeconfig, 'apiVersion: v1\nkind: Config\ncurrent-context: minikube\n')
+for (const [command, expected] of retargetCases) {
+  test(`local: ${JSON.stringify(command)}`, () => {
+    _clearCache()
+    assert.equal(decide(command, cfg, { KUBECONFIG: localKubeconfig }).action, expected)
+  })
+}
+
 test('multiline git and grep command with a quoted guarded mention is allowed', () => {
   _clearCache()
   const command = `cd /tmp/work

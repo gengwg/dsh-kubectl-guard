@@ -8,7 +8,7 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) policy plu
 
 Irreversible verbs against a non-local cluster are denied outright. Recoverable writes ask first. Reads that would print secret values or raw kubeconfig credentials ask too, because command output is sent to the model provider. Other reads and local clusters are untouched.
 
-It registers no tools of its own — it inspects the `command` argument of shell tool calls, so it covers whatever the agent runs.
+It registers no tools of its own — it inspects the `command` argument of shell tool calls, so it covers what the agent writes on a shell command line (see [Limitations](#limitations)).
 
 ## Install
 
@@ -139,6 +139,10 @@ config:
 
 A gate that can be talked around is worse than none. Active `sh -c`, `eval`, `xargs`, backticks or complex command substitutions, and an unterminated quote, are treated as a mutation when a guarded binary is mentioned: denied if the text contains an irreversible verb, asked otherwise. A guarded word inside quoted data — a grep pattern, or a single-quoted inline script — is not executed and does not by itself make the command ambiguous. An unknown verb asks rather than allows.
 
+Comments, heredoc bodies, line continuations, subshells, functions, `case` arms and process substitutions are parsed as the shell would read them. A command the guard does not know (`ssh`, `find -exec`, `flock`, `python3 -c`, ...) is treated the same way as those above when its arguments look like they run a guarded binary with anything but a plain read.
+
+The current context stops counting as local when the same line may change it first: `export KUBECONFIG=`, `kubectx`, `aws eks update-kubeconfig`, `source`, `sudo` or a relative kubeconfig path. So does `--cluster` or `--server`, and any call sent to a remote dsh host. An explicit `--context` still decides, except on a remote host.
+
 Parameter expansions are read per word. A quoted expansion such as `"$ctx"` in `kubectl --context "$ctx" get pods` is one argv word and leaves the verb and flags readable, so the command is judged normally (and a variable context is not statically known, so it counts as production). An unquoted expansion can split into several words, and an expansion in the command name, verb or flag name can change what runs, so those commands stay ambiguous. In assignment position (`tree=$(git rev-parse HEAD)`) an unquoted command substitution is not word-split and is parsed like a quoted substitution; the same form as an argument stays opaque. An attached `--dry-run=...` value that is dynamic or not a known dry-run mode is not treated as a dry run.
 
 A double-quoted `$(...)` substitution holding a simple, single-line command is parsed recursively, so `echo "$(kubectl config current-context)"` and other read-only substitutions are judged by their inner command; an inner delete or write keeps its verdict. A simple unquoted `$(...)` in assignment position is parsed the same way. Other unquoted or nested substitutions, comments, `case`, subshells, arithmetic and active backticks stay opaque.
@@ -162,6 +166,8 @@ filtering the command.
 
 ## Limitations
 
+- It reads the command line, not what the command goes on to do. A script file, an alias or function defined earlier, a file copied over the kubeconfig, or text typed into an open terminal (`terminal_send`) is not seen. Use credentials that cannot delete for anything that must be impossible.
+- Only the tools in `guardedTools` are checked, by exact name; add remote shell tools such as `<host>_bash` yourself.
 - Only `kubectl`. helm, argocd and flux are not covered; the verb table is data, so adding them is an edit to `src/verbs.js`.
 - Pass-through wrappers (`sudo`, `time`, `nice`, `timeout`, ...) are seen through, including their value-taking options and `timeout`'s duration. A wrapper that takes a bare positional argument before the command, such as `chrt -f 10 kubectl ...` or `taskset 0x1 kubectl ...`, misaligns the scan; when a guarded binary follows in that segment it is treated as ambiguous (asks or denies) rather than skipped.
 - Secret reads are recognized by the resource names on the command line. `get -f manifests/ -o yaml` prints any Secret the manifests name without asking, and so does `exec` into a pod that mounts one (though `exec` asks as a write).

@@ -5,7 +5,7 @@
 
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 
 const cache = new Map()
 // Keys carry mtime+size, so every kubeconfig rewrite adds an entry. Bound it;
@@ -60,11 +60,12 @@ export function resolveContext(inv, env = process.env) {
   // --server/--token point the request at a cluster the kubeconfig knows
   // nothing about, so a kubeconfig-derived context cannot vouch for it.
   if (inv.serverOverride) return { context: null, source: 'flag' }
-  if (inv.context) return { context: inv.context, source: 'flag' }
+  if (inv.context && !inv.remote) return { context: inv.context, source: 'flag' }
+  if (inv.remote || (inv.contextUnknown && !inv.kubeconfig)) return { context: null, source: 'kubeconfig' }
   // An inline assignment on the same command line wins over the ambient value.
   const effective = { ...env, ...(inv.env ?? {}) }
   return {
-    context: currentContext(primaryPath(inv.kubeconfig, effective)),
+    context: ((path) => (isAbsolute(path) ? currentContext(path) : null))(primaryPath(inv.kubeconfig, effective)),
     source: 'kubeconfig',
   }
 }

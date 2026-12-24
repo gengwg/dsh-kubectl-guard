@@ -4,13 +4,15 @@
 // cannot confidently read is reported as ambiguous, and the caller treats
 // ambiguity as a mutation.
 
+import { IRREVERSIBLE, REVERSIBLE, READ } from './verbs.js'
+
 const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
 const isAssignmentWord = (text) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(text)
 
 // Redirections may precede the command word (`2>&1 kubectl ...`). Match an
 // optional fd plus the operator and note whether the target is attached.
-const REDIRECTION = /^(?:[0-9]+)?(&>>?|[<>]&|<>|>\||<<<?-?|>>?)(.*)$/
+const REDIRECTION = /^(?:[0-9]+)?(&>>?|[<>]&|<>|>\||<<<?-?|<|>>?)(.*)$/
 function redirection(text) {
   const match = REDIRECTION.exec(text)
   return match === null ? null : { targetAttached: match[2] !== '' }
@@ -59,6 +61,10 @@ function tokenize(text) {
   const substitutions = []
   const unquotedSubstitutions = []
   let opaque = false
+  // Heredocs announced on this line; their bodies start at the next newline.
+  const pending = []
+  const heredocs = []
+  let unclosedHeredoc = false
   let current = ''
   let quote = null
   let dynamic = false
@@ -98,7 +104,7 @@ function tokenize(text) {
     redirTail = false
   }
   const operator = (text) => {
-    tokens.push({ text, dynamic: false, splittable: false, dynamicAt: -1, unquotedParen: false })
+    tokens.push({ text, op: true, dynamic: false, splittable: false, dynamicAt: -1, unquotedParen: false })
     redirTail = false
     atCommandStart = true
     inArray = false
@@ -113,7 +119,11 @@ function tokenize(text) {
       current += ch
       continue
     }
-    if (ch === '\\') { current += text[++i] ?? ''; redirTail = false; continue }
+    if (ch === '\\') {
+      const eol = /^\\\r?\n/.exec(text.slice(i, i + 3))
+      if (eol) { i += eol[0].length - 1; continue }
+      current += text[++i] ?? ''; redirTail = false; continue
+    }
     // An unescaped backtick is active outside single quotes, including in double quotes.
     if (ch === '`') { opaque = true; current += ch; redirTail = false; continue }
     if (quote === '"') {
@@ -133,6 +143,23 @@ function tokenize(text) {
       current += ch
       continue
     }
+    // A comment runs to the end of the line; an apostrophe in it is not a quote.
+    if (ch === '#' && current === '' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
+      while (i + 1 < text.length && text[i + 1] !== '\n') i++
+      continue
+    }
+    // Heredoc bodies are data, so they leave the token stream; parseAt() reads
+    // them only when something on the line could run them.
+    if (ch === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i - 1] !== '<') {
+      const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|([^\s;&|<>()'"]+))/.exec(text.slice(i))
+      if (m) {
+        push()
+        pending.push({ delim: m[2] ?? m[3] ?? m[4].replace(/\\/g, ''), tabs: m[1] === '-', live: m[4] !== undefined && !m[4].includes('\\') })
+        i += m[0].length - 1
+        continue
+      }
+    }
+    if ((ch === '{' || ch === '}') && current === '' && (i === 0 || /[\s;&|()]/.test(text[i - 1])) && (i + 1 >= text.length || /[\s;&|)]/.test(text[i + 1]))) { operator(ch); continue }
     if (ch === '"' || ch === "'") { quote = ch; redirTail = false; continue }
     if (ch === '$' && text[i + 1] === '(') {
       const sub = scanSubstitution(text, i)
@@ -149,13 +176,32 @@ function tokenize(text) {
       continue
     }
     if (ch === ' ' || ch === '\t') { push(); continue }
-    if (ch === '(' || ch === ')') {
-      unquotedParen = true
-      if (ch === '(' && atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=$/.test(current)) inArray = true
-      else if (ch === ')' && inArray) inArray = false
+    if (ch === '(' && atCommandStart && /^[A-Za-z_][A-Za-z0-9_]*=$/.test(current)) { unquotedParen = true; inArray = true }
+    else if (ch === ')' && inArray) { unquotedParen = true; inArray = false }
+    else if (ch === '(' || ch === ')') { push(); operator(ch); continue }
+    if (ch === '\n' && pending.length > 0) {
+      push(); operator('\n')
+      let at = i + 1
+      for (const { delim, tabs, live } of pending) {
+        const lines = []
+        let closed = false
+        while (at <= text.length) {
+          const nl = text.indexOf('\n', at)
+          const line = text.slice(at, nl === -1 ? text.length : nl)
+          at = nl === -1 ? text.length + 1 : nl + 1
+          if ((tabs ? line.replace(/^\t+/, '') : line) === delim) { closed = true; break }
+          lines.push(line)
+        }
+        // Never closed: more likely misread (`(( 1 << 2 ))`) than a real heredoc.
+        if (!closed) unclosedHeredoc = true
+        heredocs.push({ body: lines.join('\n'), live })
+      }
+      pending.length = 0
+      i = at - 1
+      continue
     }
-    const pending = text.slice(i, i + 2)
-    if (OPERATORS.has(pending)) { push(); operator(pending); i++; continue }
+    const pair = text.slice(i, i + 2)
+    if (OPERATORS.has(pair)) { push(); operator(pair); i++; continue }
     // `>&`, `<&`, `&>` and `>|` are redirections, not `&`/`|` operators.
     if (ch === '&' && text[i + 1] === '>') { push(); current += ch; redirTail = false; continue }
     if ((ch === '&' || ch === '|') && redirTail) {
@@ -169,14 +215,14 @@ function tokenize(text) {
     redirTail = ch === '>' || ch === '<'
   }
   push()
-  return { tokens, unterminated: quote !== null, opaque, substitutions, unquotedSubstitutions }
+  return { tokens, unterminated: quote !== null || unclosedHeredoc || pending.length > 0, opaque, substitutions, unquotedSubstitutions, heredocs }
 }
 
 /** Split a token stream into command segments on shell operators. */
 function segments(tokens) {
   const out = [[]]
   for (const t of tokens) {
-    if (OPERATORS.has(t.text)) out.push([])
+    if (t.op) out.push([])
     else out[out.length - 1].push(t)
   }
   return out.filter((s) => s.length > 0)
@@ -188,7 +234,7 @@ function segmentsWithOperators(tokens) {
   let seg = []
   let before = null
   for (const t of tokens) {
-    if (OPERATORS.has(t.text)) {
+    if (t.op) {
       if (seg.length > 0) {
         out.push({ tokens: seg, before, after: t.text })
         seg = []
@@ -267,7 +313,7 @@ function arraysAllowed(tokens, segmentList) {
   for (const t of tokens) {
     // Pipes are fine for ordinary references (external stages do not mutate
     // shell state); standalone array assignments still reject them below.
-    if (OPERATORS.has(t.text) && t.text !== ';' && t.text !== '\n' && t.text !== '|') return false
+    if (t.op && t.text !== ';' && t.text !== '\n' && t.text !== '|') return false
   }
   for (const { tokens: seg, before, after } of segmentList) {
     if (readArrayAssignment(seg) !== null) {
@@ -300,6 +346,9 @@ const VALUE_FLAGS = new Set([
   '--cluster', '--as', '--as-group', '--image', '--type', '--patch', '-p',
   '--timeout', '--grace-period', '--field-selector', '--container', '-c',
   '--from-literal', '--from-file', '--overrides', '--subresource',
+  '-s', '-v', '--v', '--vmodule', '--as-uid', '--as-user-extra', '--cache-dir', '--certificate-authority',
+  '--client-certificate', '--client-key', '--kuberc', '--log-flush-frequency', '--password', '--username',
+  '--profile', '--profile-output', '--request-timeout', '--tls-server-name',
 ])
 const SHORT_VALUE_FLAGS = new Set([...VALUE_FLAGS].filter((f) => f.length === 2 && f[0] === '-' && f[1] !== '-'))
 
@@ -308,17 +357,66 @@ const isEnvAssignment = (t) => isAssignmentWord(t.text)
 const tokenText = (t) => t.text
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const guardedPatterns = new Map()
+// A one- or two-letter name such as `k` is also an everyday variable name, so
+// by itself it is no mention. It has to stand where a command would and not
+// read as an expression (`for k in`, `k = 1`), or be followed by a verb.
+const VERBS = [...IRREVERSIBLE, ...REVERSIBLE, ...READ].join('|')
+const shortNamePattern = (name) => new RegExp(
+  `(?:^|[\\n;&|({!'"\`/]|\\b(?:sudo|exec|env|then|do|else|xargs|command|time)\\s)\\s*${name}\\s+(?!(?:in|not|and|or|is|if|for|else)\\b|[=<>+*/,)%!:?&|;-]\\s|=)\\S` +
+  `|(?:^|[^A-Za-z0-9_.-])${name}\\s+(?:-\\S+\\s+)*(?:${VERBS})(?![A-Za-z0-9_-])`)
 const mentionsGuarded = (text, binaries) => {
   for (const binary of binaries) {
     let pattern = guardedPatterns.get(binary)
     if (pattern === undefined) {
-      pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(binary)}([^A-Za-z0-9_-]|$)`)
+      pattern = binary.length <= 2
+        ? shortNamePattern(escapeRe(binary))
+        : new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRe(binary)}([^A-Za-z0-9_-]|$)`)
       guardedPatterns.set(binary, pattern)
     }
     if (pattern.test(text)) return true
   }
   return false
 }
+
+// `kubectl delete`, `"kubectl", "delete"` or `kubectl --context x delete` in
+// the arguments of a command we do not know: it may run them. A bare name
+// (`vim kubectl.md`, `--name kubectl`) and a read that prints no secrets are
+// left alone, as they would be on a line of their own.
+const runPatterns = new Map()
+const mayRunGuarded = (text, binaries) => {
+  for (const binary of binaries) {
+    let pattern = runPatterns.get(binary)
+    if (pattern === undefined) {
+      const flags = binary.length <= 2 ? '--(?:context|kubeconfig|namespace)\\b|-n\\b' : '-'
+      pattern = new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe)?[\\s,'"\\\\]+(?:(${VERBS})(?![A-Za-z0-9_-])|${flags}|\\$)`, 'gi')
+      runPatterns.set(binary, pattern)
+    }
+    for (const match of text.matchAll(pattern)) {
+      const verb = match[1]?.toLowerCase()
+      if (!READ.has(verb) || verb === 'config' || verb === 'auth' || /secret|--raw/i.test(text)) return true
+    }
+  }
+  return false
+}
+// Inline code is data to its interpreter unless it can start a process.
+const INTERPRETER = /^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)$/
+const STARTS_PROCESS = /exec|spawn|system|subprocess|popen|\bpty\b|\bqx\b/i
+
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'busybox', 'pwsh', 'powershell', 'source', '.'])
+// Commands whose arguments are data. Anything else that names a guarded binary may run it.
+const INERT = new Set([
+  'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'git', 'gh', 'glab', 'which', 'whereis', 'type',
+  'man', 'cat', 'bat', 'less', 'head', 'tail', 'ls', 'stat', 'file', 'readlink', 'realpath', 'sed', 'jq', 'yq',
+  'cut', 'sort', 'uniq', 'tr', 'wc', 'tee', 'diff', 'test', '[', '[[', 'cd', 'mkdir', 'touch', 'cp', 'mv', 'ln',
+  'rm', 'chmod', 'chown', 'install', 'tar', 'curl', 'wget', 'export', 'unalias', 'hash', 'apt', 'apt-get', 'dnf',
+  'yum', 'pacman', 'brew', 'pip', 'pgrep', 'pkill', 'ps', 'case', 'for', 'select', 'true', 'false', ':', 'complete',
+])
+// awk only runs a command through system() or a pipe inside its program.
+const isInert = (base, argTexts) => INERT.has(base) ||
+  (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
+const isRetarget = (base, args) => ['kubectx', 'kubie', 'kubeswitch', 'source', '.'].includes(base) ||
+  (base === 'aws' && args.includes('update-kubeconfig')) || (['gcloud', 'az'].includes(base) && args.includes('get-credentials')) ||
+  (base === 'doctl' && args.includes('kubeconfig')) || (base === 'tsh' && args.includes('kube'))
 
 /** Split `--flag=value`, `-fvalue` or a bare flag name from a token. */
 function splitFlagToken(tok, valueFlags) {
@@ -336,7 +434,7 @@ function splitFlagToken(tok, valueFlags) {
 // as a segment head means "keep looking", not "give up".
 const WRAPPERS = new Set(['time', 'nice', 'nohup', 'sudo', 'doas', 'command', 'builtin', 'exec', 'stdbuf', 'setsid', 'chrt', 'ionice', 'taskset', 'timeout', 'env', 'coproc'])
 // Shell reserved words that may prefix a command in the same segment.
-const SHELL_PREFIXES = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
+const SHELL_PREFIXES = new Set(['function', 'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
 
 // Wrapper flags that consume the following token, so the value is not
 // mistaken for the command (`sudo -u root kubectl ...`). Most wrapper flags
@@ -436,7 +534,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
   const text = String(command ?? '')
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
-  const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions } = tokenize(text)
+  const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions, heredocs } = tokenize(text)
+  if (mentionsBinary && heredocs.some((h) => h.live && /`|\$\(/.test(h.body) && mentionsGuarded(h.body, binaries))) return failClosed()
   // Unterminated syntax, opaque constructs (complex substitutions, active
   // backticks) and unquoted substitutions outside assignment position fail
   // closed.
@@ -449,6 +548,11 @@ function parseAt(command, binaries, depth, inheritedMention) {
   let unresolvedMention = false
   const segmentList = segmentsWithOperators(tokens)
   let arrays = arraysAllowed(tokens, segmentList) ? new Map() : null
+  // Kubeconfig state carried between commands on the same line.
+  const shellEnv = {}
+  let retargeted = false
+  let executor = false
+  let interpreter = false
 
   for (const { tokens: rawSeg, before, after } of segmentList) {
     if (arrays !== null) {
@@ -474,6 +578,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     const seg = arrays === null ? rawSeg : expandArrayReferences(rawSeg, arrays)
     let i = 0
     const env = {}
+    let sudo = false
     let prefixUncertain = false
     let consumedWrapper = false
     let queryOnly = false
@@ -503,6 +608,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
       if (tok.dynamic || tok.splittable || !WRAPPERS.has(base)) break
       if (base === 'command' && commandIsQuery(seg, i)) { queryOnly = true; break }
       consumedWrapper = true
+      if (base === 'sudo' || base === 'doas') sudo = true
+      if (base === 'env' && seg.some((t) => /^(-u|--unset=?)?KUBECONFIG$/.test(t.text))) retargeted = true
       i++
       const valueFlags = WRAPPER_VALUE_FLAGS.get(base) ?? new Set()
       while (i < seg.length && seg[i].text.startsWith('-')) {
@@ -529,13 +636,23 @@ function parseAt(command, binaries, depth, inheritedMention) {
       ambiguous = true
       continue
     }
-    if (head === undefined) continue
+    if (head === undefined) { if (!consumedWrapper) Object.assign(shellEnv, env); continue }
     if (head.dynamic || head.splittable) {
       if (mentionsBinary) ambiguous = true
       continue
     }
     const headBase = basename(head.text)
     const argsAfterHead = seg.slice(i + 1)
+    const argTexts = argsAfterHead.map(tokenText)
+    if (['export', 'declare', 'typeset', 'readonly'].includes(headBase)) {
+      for (const t of argsAfterHead) if (isEnvAssignment(t)) shellEnv[t.text.slice(0, t.text.indexOf('='))] = t.text.slice(t.text.indexOf('=') + 1)
+    }
+    if ((headBase === 'unset' && argTexts.includes('KUBECONFIG')) || isRetarget(headBase, argTexts)) retargeted = true
+    if (INTERPRETER.test(headBase)) interpreter = true
+    // A shell on another host, or root's, has its own kubeconfig.
+    if (headBase === 'ssh' || (sudo && SHELLS.has(headBase))) retargeted = true
+    if (SHELLS.has(headBase) || ['ssh', 'eval', 'xargs', 'parallel'].includes(headBase) || head.text.includes('/')) executor = true
+    if (SHELLS.has(headBase) && before === '|' && mentionsBinary && !argTexts.some((t) => !t.startsWith('-'))) { ambiguous = true; continue }
     const shellCommand = (headBase === 'sh' || headBase === 'bash') &&
       argsAfterHead.some((t) => !t.dynamic && /^-[A-Za-z]*c[A-Za-z]*$/.test(t.text))
     if (headBase === 'eval' || headBase === 'xargs' || shellCommand) {
@@ -547,6 +664,10 @@ function parseAt(command, binaries, depth, inheritedMention) {
       }
     }
     if (!binaries.has(headBase)) {
+      if (isInert(headBase, argTexts)) continue
+      const argText = argTexts.join(' ')
+      const dataOnly = INTERPRETER.test(headBase) && !STARTS_PROCESS.test(argText)
+      if ((!dataOnly && mayRunGuarded(argText, binaries)) || /^(kubectl|kubecolor)(\.exe)?$/i.test(headBase.split('\\').pop())) { ambiguous = true; continue }
       // A wrapper flag we do not know may have consumed the real command as
       // its value. If a guarded binary or another dynamic word sits later in
       // the same segment, the wrapper scan is off: treat the segment as opaque.
@@ -617,12 +738,14 @@ function parseAt(command, binaries, depth, inheritedMention) {
       kubeconfig: flag(rest, '--kubeconfig').value,
       // --server/--token bypass the kubeconfig entirely; any context the
       // resolver reads would describe the wrong cluster, so report none.
-      serverOverride: flag(rest, '--server').value !== undefined || flag(rest, '--token').value !== undefined,
+      serverOverride: ['--server', '-s', '--token', '--cluster'].some((f) => flag(rest, f).value !== undefined),
+      contextUnknown: retargeted || sudo,
       // NaN for dynamic or non-numeric values; tierOf only denies an explicit 0.
       replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),
       dryRun: dryRunValue(rest),
-      prune: rest.some((t) => t.text === '--prune'),
-      force: rest.some((t) => t.text === '--force'),
+      prune: rest.some((t) => /^--prune(=(?!false|0|f$))?/i.test(t.text) && !/^--prune-/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
+      force: rest.some((t) => /^--force(=|$)/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
+      flatten: rest.some((t) => /^--flatten(=|$)/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
       output: outputFormat(rest),
       template: rest.some((t) => t.text === '--template' || t.text.startsWith('--template=')),
       // `config view --raw` is boolean; `get --raw <path>` takes an API path.
@@ -630,7 +753,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
       rawDynamic: hasRaw && rawInfo.dynamic,
       // Inline `KUBECONFIG=... kubectl ...` overrides the ambient environment,
       // exactly as the shell would apply it.
-      env,
+      env: { ...shellEnv, ...env },
     })
   }
 
@@ -645,6 +768,14 @@ function parseAt(command, binaries, depth, inheritedMention) {
     // A nested parse with no invocation defers to its own unresolvedMention
     // signal; query-only segments (`command -v`) leave it false.
     if (nested.ambiguous || (nested.invocations.length === 0 && nested.unresolvedMention)) ambiguous = true
+  }
+
+  for (const { body } of heredocs) {
+    if (interpreter && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
+    if (!executor || !mentionsGuarded(body, binaries)) continue
+    const nested = parseAt(body, binaries, depth + 1, mentionsBinary)
+    invocations.push(...nested.invocations.map((inv) => ({ ...inv, contextUnknown: inv.contextUnknown || retargeted, env: { ...shellEnv, ...inv.env } })))
+    if (nested.ambiguous) ambiguous = true
   }
 
   // A bare binary token as a segment head that yielded no invocation is
