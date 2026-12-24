@@ -326,6 +326,8 @@ const syntaxCases = [
   ["kubectl apply --prune -f d.yaml\ncat <<EOF\nnever closed", 'deny'],
   ["kubectl scale deploy/web --replicas=10\ncat <<EOF\nnever closed", 'ask'],
   ["git fetch --prune; kubectl get pods -n $NS", 'ask'],
+  ['kubectl apply -f "https://example.invalid/m.yaml?a=1&b=2" --prune --all $EXTRA', 'deny'],
+  ["kubectl scale -l 'a in (b;c)' deploy --replicas=0 $EXTRA", 'deny'],
   ["kubectl apply -f d.yaml \\\n  --prune $EXTRA", 'deny'],
   ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["cat <<'A' <<'B'\none's\nA\ntwo's\nB\nkubectl delete ns x", 'deny'],
@@ -448,6 +450,10 @@ const runsAnArgument = [
   "sed '/a/Ie kubectl delete ns x' f",
   "sed 's/.*/kubectl delete ns x/e' f",
   "git -c core.pager='kubectl delete ns x' log",
+  "sed -e's/.*/kubectl delete ns x/eg' f",
+  "sed -ne's/.*/kubectl delete ns x/e' f",
+  "sed --expression='s/.*/kubectl delete ns x/e' f",
+  "sed -e'1e kubectl delete ns x' f",
 ]
 for (const command of runsAnArgument) {
   test(`runs an argument: ${JSON.stringify(command)}`, () => {

@@ -558,7 +558,7 @@ const SED_RUNS_RESULT = /(?:^|[\s;{}!$/,0-9IM])s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\
 // The parts of the arguments that git and GNU sed run as a command.
 function argumentsRun(base, argTexts) {
   if (base === 'sed') {
-    return argTexts.filter((t) => /(?:^|[0-9$;{}/,!IM\s])e(?:\s|$)/.test(t) || SED_RUNS_RESULT.test(t))
+    return argTexts.map((t) => t.replace(/^(?:-[A-Za-z]*e|--expression=)/, '')).filter((t) => /(?:^|[0-9$;{}/,!IM\s])e(?:\s|$)/.test(t) || SED_RUNS_RESULT.test(t))
   }
   if (base !== 'git') return []
   // `-c alias.x=!cmd`, `-c core.pager=cmd` and the like; `-c user.name=x` is data.
