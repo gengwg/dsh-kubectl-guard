@@ -180,7 +180,8 @@ function tokenize(text) {
     // `(( 1 << x ))` is arithmetic: `<<` is a shift there, not a heredoc.
     if (ch === '(' && current === '' && text[i + 1] === '(') {
       const arithmetic = /^\(\([^()'"`$\n]*\)\)/.exec(text.slice(i, i + 200))
-      if (arithmetic) { i += arithmetic[0].length - 1; continue }
+      // It ends a command: `for ((;;)) do cmd` needs no `;` before `do`.
+      if (arithmetic) { push(); operator(';'); i += arithmetic[0].length - 1; continue }
     }
     // `<(cmd)` is one argument of the outer command, whose flags go on after it.
     if ((ch === '<' || ch === '>') && text[i + 1] === '(') {
@@ -297,51 +298,61 @@ function segmentsWithOperators(tokens) {
   return out
 }
 
-const GROUPING = new Set(['(', ')', '{', '}', 'do', 'done', 'then', 'fi', 'case', 'esac'])
-const COPIES = new Set(['tee', 'cp', 'mv', 'ln', 'install', 'sort', 'sed', 'awk', 'gawk', 'mawk', 'git', 'tar'])
-const ONLY_READS = /^(commit|tag|notes|log|show|grep|diff)$/
-const isPattern = (t) => t.dynamic || /[*?]/.test(t.text)
+const GROUPING = new Set(['(', ')', '{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'coproc'])
+// Commands that only print what they read.
+const PRINTS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail', 'wc', 'cut', 'tr', 'jq', 'diff', 'echo', 'printf', 'true', ':', 'gh', 'glab'])
+const COPIES = new Set(['cp', 'mv', 'ln', 'install', 'tee', 'sort', 'sed', 'awk', 'gawk', 'mawk', 'tar', 'rsync', 'scp'])
+const REDIRECT = /^(?:\d+|\{\w+\})?(&>>?|<>|<&?|>>|>\||>&?)(.*)$/s
+const DOCUMENT = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i
+const SHELL_WORD = /(?:^|[^\w.-])(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|busybox|pwsh|source|eval|xargs)(?![\w-])|(?:^|\s)\.\s/
 
 /**
- * How the commands that may run a heredoc would read it: its own pipeline, and
- * later commands that name a file the pipeline wrote.
+ * Whether a heredoc is only text: printed, or written to a document that
+ * nothing else on the line runs. There are too many ways to run a file to list
+ * them, so anything else counts as text that the line may run.
  */
-function heredocReaders(at, segmentList, tokens) {
-  const all = new Set(segmentList.map((s) => s.reads))
+function heredocIsText(at, segmentList, tokens, nestedReads) {
   const own = segmentList.findIndex((s) => at <= s.end)
-  // `tee >(bash)`: the reader is not one of these segments.
-  if (tokens.some((t) => t.text.includes(PROCESS_SUBSTITUTION))) return all.add('unknown')
-  // In a group or a loop the reader can be any command of it.
-  if (own === -1 || tokens.some((t) => GROUPING.has(t.text))) return all
+  // Inside a group or a loop, or after `exec > file`, the output can go anywhere.
+  if (own === -1 || tokens.slice(0, at + 1).some((t) => GROUPING.has(t.text))) return false
+  if (segmentList.some((s) => s.reads !== undefined && s.head === undefined)) return false
   let end = own
   while (/^\|&?$/.test(segmentList[end].after ?? '') && end + 1 < segmentList.length) end++
-  const readers = new Set()
-  const files = []
-  let anyFile = false
-  const wrote = (t) => {
-    const name = basename(t.text.replace(/^\d*(?:&>>?|>[>|]?)/, ''))
-    if (isPattern(t)) anyFile = true
-    else if (name !== '' && !/^(?:-.*|&\d*|null|\.\.?)$/.test(name)) files.push(name.replace(/(?<=.)\.\w+$/, ''))
+
+  const written = new Set()
+  const document = (t) => {
+    if (t === undefined || t.dynamic || t.splittable || /[*?[{~]/.test(t.text) || !DOCUMENT.test(t.text)) return false
+    // A directory is another way to name the file.
+    for (const part of t.text.split('/')) if (!/^\.{0,2}$/.test(part)) written.add(part)
+    return true
   }
-  const names = (t) => anyFile || isPattern(t) ||
-    files.some((f) => new RegExp(`(?:^|[^\\w-])${escapeRe(f)}(?![\\w-])`).test(t.text))
-  for (const [i, { tokens: seg, head, args, reads }] of segmentList.entries()) {
-    const piped = i >= own && i <= end
-    const copies = COPIES.has(head) && !(head === 'git' && args.some((a) => ONLY_READS.test(a)))
-    if (piped || ((files.length > 0 || anyFile) && seg.some(names))) {
-      if (reads !== undefined) readers.add(reads)
-      if (!piped && !copies) continue
-      for (const [j, t] of seg.entries()) {
-        const redirected = /^\d*(?:&>>?|>[>|]?)/.exec(t.text)
-        if (redirected && redirected[0] === t.text) { if (seg[j + 1]) wrote(seg[j + 1]) }
-        else if (redirected || (copies && j > 0)) wrote(t)
+  for (const [i, { tokens: seg, head, args, before }] of segmentList.slice(own, end + 1).entries()) {
+    if ((i > 0 && !/^\|&?$/.test(before)) || seg.some((t) => GROUPING.has(t.text))) return false
+    const prints = PRINTS.has(head) || (head === 'git' && args.some((a) => /^(?:commit|tag|notes)$/.test(a)))
+    if (!prints && head !== 'tee') return false
+    for (let i = 0; i < seg.length; i++) {
+      const [, op, attached] = REDIRECT.exec(seg[i].text) ?? []
+      if (op === undefined) {
+        if (seg[i].text.includes(PROCESS_SUBSTITUTION)) return false
+        if (head === 'tee' && basename(seg[i].text) !== 'tee' && !seg[i].text.startsWith('-') && !document(seg[i])) return false
+        continue
       }
-      if (/^(?:git|[gm]?awk|sed|tar)$/.test(head) && copies) anyFile = true
+      const target = attached === '' ? seg[++i] : { ...seg[i], text: attached }
+      if (op.startsWith('<') && op !== '<>') continue
+      if (op.endsWith('&') && /^[12]$/.test(target?.text)) continue
+      if (!/^\/dev\/(?:null|stdout|stderr|tty)$/.test(target?.text) && !document(target)) return false
     }
   }
-  // A background command may already be reading the file, or a pipe.
-  if ((files.length > 0 || anyFile) && tokens.some((t) => t.op && t.text === '&')) return all
-  return readers
+  if (written.size === 0) return true
+  if (written.size > 50 || nestedReads.size > 0 || tokens.some((t) => t.op && t.text === '&')) return false
+
+  const file = new RegExp(`(?:^|[^\\w.-])(?:${[...written].map(escapeRe).join('|')})(?![\\w-])`)
+  const names = (t) => t.dynamic || t.splittable || /[*?[]/.test(t.text) || file.test(t.text)
+  return !segmentList.some(({ tokens: seg, head, before, after }, i) => (i < own || i > end) && seg.some(names) && (
+    /^\|&?$/.test(before ?? '') || /^\|&?$/.test(after ?? '') || COPIES.has(head) || SHELLS.has(head) || INTERPRETER.test(head) ||
+    file.test(head ?? '') || seg.some((t) => REDIRECT.test(t.text) || SHELL_WORD.test(t.text)) ||
+    // An unknown command may run a directory or a pattern, such as `run-parts d`.
+    (!INERT.has(head) && !seg.some((t) => DOCUMENT.test(t.text)))))
 }
 
 const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
@@ -481,7 +492,7 @@ const mentionsGuarded = (text, binaries) => {
 // (`vim kubectl.md`, `--name kubectl`) and a read that prints no secrets are
 // left alone, as they would be on a line of their own.
 const runPatterns = new Map()
-const VERB_WORD = new RegExp(`^(${VERBS})(?![A-Za-z0-9_-])`, 'i')
+const VERB_WORD = new RegExp(`^(${VERBS}|run|debug|certificate|attach)(?![A-Za-z0-9_-])`, 'i')
 /** The verb after any flags, or undefined when the first word is not a verb. */
 function launchedVerb(words) {
   let i = 0
@@ -500,7 +511,7 @@ const mayRunGuarded = (text, binaries) => {
       const short = binary.length <= 2
       // Between words: spaces, or the quotes and commas of an argument list. A
       // bare comma after a short name is a list of columns, not a command.
-      const gap = short ? `(?:\\s+["']?|["']\\s*,\\s*["'])` : `[\\s,'"\\\\]+`
+      const gap = short ? `(?:\\s+["']?|["']\\s*,\\s*["'])` : `(?:[\\s'"\\\\]|(?<=[\\s'"\\\\]),|,(?=[\\s'"\\\\]))+`
       pattern = {
         gap: new RegExp(gap),
         start: new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe|:[\\w.-]+)?${gap}(?=\\S)`, 'gi'),
@@ -521,6 +532,8 @@ const mayRunGuarded = (text, binaries) => {
 // Inline code is data to its interpreter unless it can start a process.
 const INTERPRETER = /^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)$/
 const STARTS_PROCESS = /exec|spawn|system|subprocess|popen|\bpty\b|\bqx\b/i
+const BACKTICK_RUNS = /^(?:perl|ruby|php)$/
+const startsProcess = (code, backticks) => STARTS_PROCESS.test(code) || (backticks && code.includes('`'))
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'busybox', 'pwsh', 'powershell', 'source', '.'])
 // Commands whose arguments are data. Anything else that names a guarded binary may run it.
@@ -530,20 +543,29 @@ const INERT = new Set([
   'cut', 'sort', 'uniq', 'tr', 'wc', 'tee', 'diff', 'test', '[', '[[', 'cd', 'mkdir', 'touch', 'cp', 'mv', 'ln',
   'rm', 'chmod', 'chown', 'install', 'tar', 'curl', 'wget', 'export', 'unalias', 'hash', 'apt', 'apt-get', 'dnf',
   'yum', 'pacman', 'brew', 'pip', 'pgrep', 'pkill', 'ps', 'case', 'for', 'select', 'true', 'false', ':', 'complete',
+  'date', 'pwd', 'sleep', 'whoami', 'id', 'hostname', 'uname', 'basename', 'dirname', 'df', 'du', 'free', 'uptime', 'seq',
+  'set', 'shift', 'return', 'exit', 'wait', 'sync', 'sha256sum', 'md5sum', 'cmp', 'comm', 'nl', 'tac',
 ])
-// awk only runs a command through system() or a pipe inside its program.
-const isInert = (base, argTexts) => (base === 'find' ? findIsInert(argTexts) : INERT.has(base) && !runsArguments(base, argTexts)) ||
-  (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
-// The arguments with which git and GNU sed start a shell command.
-function runsArguments(base, argTexts) {
-  if (base === 'sed') return argTexts.some((t) => /(?:^|[0-9$;{}/,])\s*e\s+\S/.test(t))
-  if (base !== 'git') return false
+// The parts of the arguments that git and GNU sed run as a command.
+function argumentsRun(base, argTexts) {
+  if (base === 'sed') {
+    return argTexts.filter((t) => /(?:^|[0-9$;{}/,!IM\s])e(?:\s|$)/.test(t) || /s([^\w\s]).*\1.*\1[gpimIM0-9]*e/s.test(t))
+  }
+  if (base !== 'git') return []
   // `-c alias.x=!cmd`, `-c core.pager=cmd` and the like; `-c user.name=x` is data.
-  return argTexts.some((t, i) => argTexts[i - 1] === '-c' && /^(?:alias\.|[^=]*(?:pager|editor|command|external|helper|textconv|program|hookspath|cmd)[^=]*=)/i.test(t)) ||
-    (argTexts.includes('submodule') && argTexts.includes('foreach')) ||
-    (argTexts.includes('bisect') && argTexts.includes('run')) ||
-    (argTexts.includes('rebase') && argTexts.some((t) => /^(?:-x|--exec(?:=|$))/.test(t)))
+  const settings = argTexts.flatMap((t, i) => {
+    const setting = argTexts[i - 1] === '-c' && /^(?:alias\.|[^=]*(?:pager|editor|command|external|helper|textconv|program|hookspath|cmd)[^=]*=)/i.test(t)
+    return setting ? [t.slice(t.indexOf('=') + 1)] : []
+  })
+  const runs = (argTexts.includes('submodule') && argTexts.includes('foreach')) || (argTexts.includes('bisect') && argTexts.includes('run')) ||
+    (argTexts.includes('rebase') && argTexts.some((t) => /^(?:-[a-z]*x|--exec(?:=|$))/.test(t)))
+  return runs ? [...settings, argTexts.map((t) => t.replace(/^-[a-z]*x(?=.)/, '')).join(' ')] : settings
 }
+// A plain program name in a setting (`core.pager=cat`) runs nothing of ours.
+const isPlainSetting = (t) => /^(?:[\w-]*|\/dev\/null)$/.test(t) && !SHELLS.has(t)
+// awk only runs a command through system() or a pipe inside its program.
+const isInert = (base, argTexts) => (base === 'find' ? findIsInert(argTexts) : INERT.has(base) && argumentsRun(base, argTexts).every((t) => base === 'git' && isPlainSetting(t))) ||
+  (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
 // find is as harmless as what it runs. The commands of a nested find are later
 // in the same list, so each one is looked at once.
 function findIsInert(argTexts) {
@@ -670,10 +692,10 @@ export function parseCommand(command, binaries) {
 
 function parseAt(command, binaries, depth, inheritedMention) {
   // Nesting already fails closed in scanSubstitution; bound recursion anyway.
-  const failClosed = () => ({ invocations: [], ambiguous: true, unresolvedMention: false })
+  const failClosed = () => ({ invocations: [], ambiguous: true, unresolvedMention: false, reads: new Set(['unknown']) })
   if (depth > 8) return failClosed()
   const text = String(command ?? '')
-  const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
+  const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries) || mentionsGuarded(text.replace(/\\\r?\n/g, ''), binaries)
 
   const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions, processSubstitutions, heredocs } = tokenize(text)
   if (mentionsBinary && heredocs.some((h) => h.live && /`|\$\(/.test(h.body.replace(/\\./g, '')) && mentionsGuarded(h.body, binaries))) return failClosed()
@@ -813,9 +835,9 @@ function parseAt(command, binaries, depth, inheritedMention) {
     }
     if (!binaries.has(headBase)) {
       if (isInert(headBase, argTexts)) continue
-      const argText = argTexts.join(' ')
-      const dataOnly = INTERPRETER.test(headBase) && !STARTS_PROCESS.test(argText) &&
-        !(/^(?:perl|ruby|php)$/.test(headBase) && argText.includes('`'))
+      const run = argumentsRun(headBase, argTexts)
+      const argText = (run.length > 0 ? run : argTexts).join(' ')
+      const dataOnly = INTERPRETER.test(headBase) && !startsProcess(argText, BACKTICK_RUNS.test(headBase))
       if ((!dataOnly && mayRunGuarded(argText, binaries)) || /^(kubectl|kubecolor)(\.exe)?$/i.test(headBase.split('\\').pop())) { ambiguous = true; continue }
       // A wrapper flag we do not know may have consumed the real command as
       // its value. If a guarded binary or another dynamic word sits later in
@@ -918,20 +940,28 @@ function parseAt(command, binaries, depth, inheritedMention) {
       { ...inv, contextUnknown: inv.contextUnknown || retargeted || elsewhere })))
     if (nested.ambiguous) ambiguous = true
   }
+  // What commands inside `$(...)` and `<(...)` would do with a file.
+  const nestedReads = new Set()
   for (const inner of substitutions) {
     const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
     takeNested(nested)
+    for (const r of nested.reads) nestedReads.add(r)
     // A nested parse with no invocation defers to its own unresolvedMention
     // signal; query-only segments (`command -v`) leave it false.
     if (nested.invocations.length === 0 && nested.unresolvedMention) ambiguous = true
   }
-  for (const inner of processSubstitutions) takeNested(parseAt(inner, binaries, depth + 1, mentionsBinary))
+  for (const inner of processSubstitutions) {
+    const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
+    takeNested(nested)
+    for (const r of nested.reads) nestedReads.add(r)
+  }
 
+  const readers = new Set(segmentList.map((s) => s.reads).filter((r) => r !== undefined))
   for (const { body, at } of heredocs) {
-    if (!mentionsGuarded(body, binaries)) continue
-    const readers = heredocReaders(at, segmentList, tokens)
+    if (!mentionsGuarded(body, binaries) || heredocIsText(at, segmentList, tokens, nestedReads)) continue
+    for (const r of nestedReads) readers.add(r)
     const unknown = readers.has('unknown')
-    if (readers.has('code') && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
+    if (readers.has('code') && startsProcess(body, segmentList.some((s) => BACKTICK_RUNS.test(s.head))) && mayRunGuarded(body, binaries)) ambiguous = true
     if (unknown && mayRunGuarded(body, binaries)) ambiguous = true
     if (unknown || readers.has('shell')) takeNested(parseAt(body, binaries, depth + 1, mentionsBinary), unknown)
   }
@@ -947,5 +977,6 @@ function parseAt(command, binaries, depth, inheritedMention) {
     })
     if (bareHead) ambiguous = true
   }
-  return { invocations, ambiguous, unresolvedMention }
+  for (const { reads } of segmentList) if (reads !== undefined) nestedReads.add(reads)
+  return { invocations, ambiguous, unresolvedMention, reads: nestedReads }
 }

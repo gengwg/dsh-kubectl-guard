@@ -64,8 +64,11 @@ export function resolveContext(inv, env = process.env) {
   if (inv.remote || (inv.contextUnknown && !inv.kubeconfig)) return { context: null, source: 'kubeconfig' }
   // An inline assignment on the same command line wins over the ambient value.
   const effective = { ...env, ...(inv.env ?? {}) }
+  const path = primaryPath(inv.kubeconfig, effective)
   return {
-    context: ((path) => (isAbsolute(path) ? currentContext(path) : null))(primaryPath(inv.kubeconfig, effective)),
+    // The command may run in another directory than dsh, so a relative path
+    // could name a different file here.
+    context: isAbsolute(path) ? currentContext(path) : null,
     source: 'kubeconfig',
   }
 }
