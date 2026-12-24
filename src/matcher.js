@@ -194,6 +194,8 @@ function tokenize(text) {
         continue
       }
     }
+    // `$[1 << 2]` is bash's old arithmetic.
+    if (ch === '$' && text[i + 1] === '[') opaque = true
     if (ch === '$' && text[i + 1] === '{') braces++
     else if (ch === '}' && braces > 0) { braces--; current += ch; redirTail = false; continue }
     if (ch === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i - 1] !== '<') {

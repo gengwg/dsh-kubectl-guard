@@ -319,6 +319,8 @@ const syntaxCases = [
   ["pytest -k 'not kubectl'", 'allow'],
   ["while read k v; do echo \"$k $v\"; done < f", 'allow'],
   ["(( n = 1 << 2 ))\nkubectl delete ns x", 'deny'],
+  ["(( n = (1 << 2) ))\nkubectl delete ns x\n2", 'deny'],
+  ["echo $[1<<2]\nkubectl delete ns x\n2]", 'deny'],
   ["cat <<EOF\nnever closed\nkubectl delete ns x", 'deny'],
   ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["cat <<'A' <<'B'\none's\nA\ntwo's\nB\nkubectl delete ns x", 'deny'],
