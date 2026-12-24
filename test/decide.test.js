@@ -334,6 +334,62 @@ for (const [command, expected] of syntaxCases) {
   })
 }
 
+// Which command on the line gets to read a heredoc.
+const DOC = "<<'EOF'\nkubectl delete ns x\nEOF"
+const heredocCases = [
+  [`date; cat ${DOC}`, 'allow'],
+  [`cat > doc.md ${DOC}\nnpm test`, 'allow'],
+  [`git commit -F - ${DOC}\nnpm test && date`, 'allow'],
+  [`cat > run.sh ${DOC}\ngit add run.sh`, 'allow'],
+  [`cat ${DOC}\nbash other.sh`, 'allow'],
+  [`cat ${DOC.replace('\n', ' | bash\n')}`, 'deny'],
+  [`cat ${DOC.replace('\n', ' | grep -v x | ssh host\n')}`, 'deny'],
+  [`cat > run.sh ${DOC}\nbash run.sh`, 'deny'],
+  [`cat > run.sh ${DOC}\nbash ./*.sh`, 'deny'],
+  [`cat > "$f" ${DOC}\nbash "$f"`, 'deny'],
+  [`cat > run.sh ${DOC}\nchmod +x run.sh && ./run.sh`, 'deny'],
+  [`cat > /tmp/run.sh ${DOC}\ncd /tmp; ssh host 'bash -s' < run.sh`, 'deny'],
+  [`tee run.sh ${DOC}\nflock /tmp/l ./run.sh`, 'deny'],
+  [`cat > a ${DOC}\nmv a b; ./b`, 'deny'],
+  [`cat > notes.md ${DOC}\nbash notes.md`, 'deny'],
+  [`cat > >(bash) ${DOC}`, 'deny'],
+  [`bash fifo & cat > fifo ${DOC}`, 'deny'],
+  [`{ cat ${DOC}\n} | bash`, 'deny'],
+  [`while read -r l; do ssh host "$l"; done ${DOC}`, 'deny'],
+  [`f() { bash; }\nf ${DOC}`, 'deny'],
+  [`cat <<'A'; bash <<'B'\nhello\nA\nkubectl delete ns x\nB`, 'deny'],
+  [`cat <<'A'; bash <<'B'\nkubectl delete ns x\nA\necho hello\nB`, 'allow'],
+]
+for (const [command, expected] of heredocCases) {
+  test(`heredoc: ${JSON.stringify(command)}`, () => {
+    _clearCache()
+    assert.equal(decide(command, cfg, env).action, expected)
+  })
+}
+
+// The first word after the flags is the verb, whatever the flags look like.
+for (const flags of ['--namespace=default', '-n default', '-ndefault', '--context x -n default', '-v=6 --request-timeout=5s', '--insecure-skip-tls-verify', '--new-flag value', '--new-flag']) {
+  test(`launched with ${flags}`, () => {
+    _clearCache()
+    assert.equal(decide(`ssh host 'kubectl ${flags} delete events --all'`, cfg, env).action, 'deny')
+  })
+}
+test('a launched read with flags stays a read', () => {
+  _clearCache()
+  for (const c of ["ssh host 'kubectl --namespace=default get events'", "ssh host kubectl -n default get events"])
+    assert.equal(decide(c, cfg, env).action, 'allow', c)
+})
+
+test('repeated syntax does not stall the guard', () => {
+  for (const unit of ['find . -exec ', 'find . -exec git -c ', 'ssh h kubectl --a ', 'k -n ', "cat <<'E' ; ", '( ', '{ ', '$( ', '"$( ', '<( ', 'sudo -u ', 'x=( ', 'env ', '-', '\\\n', '${ ', 'cat > a; mv a b; ']) {
+    _clearCache()
+    const started = performance.now()
+    decide(unit.repeat(2000) + 'echo kubectl', cfg, env)
+    const ms = performance.now() - started
+    assert.ok(ms < 2000, `${JSON.stringify(unit)} took ${Math.round(ms)} ms`)
+  }
+})
+
 // The current context is local, but the command goes somewhere else.
 const retargetCases = [
   ["kubectl delete ns x \\\n  --context prod-eu", 'deny'],

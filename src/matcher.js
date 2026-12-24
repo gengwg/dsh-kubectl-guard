@@ -201,7 +201,7 @@ function tokenize(text) {
       if (m) {
         push()
         // Any quoting in the delimiter makes the body literal.
-        pending.push({ delim: m[2].replace(/['"\\]/g, ''), tabs: m[1] === '-', live: !/['"\\]/.test(m[2]) })
+        pending.push({ delim: m[2].replace(/['"\\]/g, ''), tabs: m[1] === '-', live: !/['"\\]/.test(m[2]), at: tokens.length })
         i += m[0].length - 1
         continue
       }
@@ -229,7 +229,7 @@ function tokenize(text) {
     if (ch === '\n' && pending.length > 0) {
       push(); operator('\n')
       let at = i + 1
-      for (const { delim, tabs, live } of pending) {
+      for (const { delim, tabs, live, at: opener } of pending) {
         const lines = []
         let closed = false
         while (at <= text.length) {
@@ -241,7 +241,7 @@ function tokenize(text) {
         }
         // Never closed: more likely misread (`(( 1 << 2 ))`) than a real heredoc.
         if (!closed) unclosedHeredoc = true
-        heredocs.push({ body: lines.join('\n'), live })
+        heredocs.push({ body: lines.join('\n'), live, at: opener })
       }
       pending.length = 0
       i = at - 1
@@ -280,10 +280,10 @@ function segmentsWithOperators(tokens) {
   const out = []
   let seg = []
   let before = null
-  for (const t of tokens) {
+  for (const [at, t] of tokens.entries()) {
     if (t.op) {
       if (seg.length > 0) {
-        out.push({ tokens: seg, before, after: t.text })
+        out.push({ tokens: seg, before, after: t.text, end: at })
         seg = []
       }
       before = t.text
@@ -291,8 +291,55 @@ function segmentsWithOperators(tokens) {
       seg.push(t)
     }
   }
-  if (seg.length > 0) out.push({ tokens: seg, before, after: null })
+  if (seg.length > 0) out.push({ tokens: seg, before, after: null, end: tokens.length })
   return out
+}
+
+const GROUPING = new Set(['(', ')', '{', '}', 'do', 'done', 'then', 'fi', 'case', 'esac'])
+const COPIES = new Set(['tee', 'cp', 'mv', 'ln', 'install', 'sort', 'sed', 'awk', 'gawk', 'mawk', 'git', 'tar'])
+const ONLY_READS = /^(commit|tag|notes|log|show|grep|diff)$/
+const isPattern = (t) => t.dynamic || /[*?]/.test(t.text)
+
+/**
+ * How the commands that may run a heredoc would read it: its own pipeline, and
+ * later commands that name a file the pipeline wrote.
+ */
+function heredocReaders(at, segmentList, tokens) {
+  const all = new Set(segmentList.map((s) => s.reads))
+  const own = segmentList.findIndex((s) => at <= s.end)
+  // `tee >(bash)`: the reader is not one of these segments.
+  if (tokens.some((t) => t.text.includes(PROCESS_SUBSTITUTION))) return all.add('unknown')
+  // In a group or a loop the reader can be any command of it.
+  if (own === -1 || tokens.some((t) => GROUPING.has(t.text))) return all
+  let end = own
+  while (/^\|&?$/.test(segmentList[end].after ?? '') && end + 1 < segmentList.length) end++
+  const readers = new Set()
+  const files = []
+  let anyFile = false
+  const wrote = (t) => {
+    const name = basename(t.text.replace(/^\d*(?:&>>?|>[>|]?)/, ''))
+    if (isPattern(t)) anyFile = true
+    else if (name !== '' && !/^(?:-.*|&\d*|null|\.\.?)$/.test(name)) files.push(name.replace(/(?<=.)\.\w+$/, ''))
+  }
+  const names = (t) => anyFile || isPattern(t) ||
+    files.some((f) => new RegExp(`(?:^|[^\\w-])${escapeRe(f)}(?![\\w-])`).test(t.text))
+  for (const [i, { tokens: seg, head, args, reads }] of segmentList.entries()) {
+    const piped = i >= own && i <= end
+    const copies = COPIES.has(head) && !(head === 'git' && args.some((a) => ONLY_READS.test(a)))
+    if (piped || ((files.length > 0 || anyFile) && seg.some(names))) {
+      if (reads !== undefined) readers.add(reads)
+      if (!piped && !copies) continue
+      for (const [j, t] of seg.entries()) {
+        const redirected = /^\d*(?:&>>?|>[>|]?)/.exec(t.text)
+        if (redirected && redirected[0] === t.text) { if (seg[j + 1]) wrote(seg[j + 1]) }
+        else if (redirected || (copies && j > 0)) wrote(t)
+      }
+      if (/^(?:git|[gm]?awk|sed|tar)$/.test(head) && copies) anyFile = true
+    }
+  }
+  // A background command may already be reading the file, or a pipe.
+  if ((files.length > 0 || anyFile) && tokens.some((t) => t.op && t.text === '&')) return all
+  return readers
 }
 
 const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
@@ -432,6 +479,18 @@ const mentionsGuarded = (text, binaries) => {
 // (`vim kubectl.md`, `--name kubectl`) and a read that prints no secrets are
 // left alone, as they would be on a line of their own.
 const runPatterns = new Map()
+const VERB_WORD = new RegExp(`^(${VERBS})(?![A-Za-z0-9_-])`, 'i')
+/** The verb after any flags, or undefined when the first word is not a verb. */
+function launchedVerb(words) {
+  let i = 0
+  while (words[i]?.startsWith('-')) {
+    const { name, attached } = splitFlagToken({ text: words[i] }, SHORT_VALUE_FLAGS)
+    i += !attached && VALUE_FLAGS.has(name) ? 2 : 1
+    // After a flag we do not know, a word that is no verb is taken as its value.
+    if (!attached && !VALUE_FLAGS.has(name) && words[i] !== undefined && !words[i].startsWith('-') && !VERB_WORD.test(words[i])) i++
+  }
+  return VERB_WORD.exec(words[i] ?? '')?.[1].toLowerCase()
+}
 const mayRunGuarded = (text, binaries) => {
   for (const binary of binaries) {
     let pattern = runPatterns.get(binary)
@@ -440,14 +499,18 @@ const mayRunGuarded = (text, binaries) => {
       // Between words: spaces, or the quotes and commas of an argument list. A
       // bare comma after a short name is a list of columns, not a command.
       const gap = short ? `(?:\\s+["']?|["']\\s*,\\s*["'])` : `[\\s,'"\\\\]+`
-      const word = `[^\\s,'"\\\\-][^\\s,'"\\\\]*`
-      const flags = `(?:-[^\\s,'"\\\\]+${gap}(?:${word}${gap})?){0,8}`
-      const anyFlag = short ? '--(?:context|kubeconfig|namespace)\\b|-n\\b' : '-'
-      pattern = new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe|:[\\w.-]+)?${gap}(?:${flags}(${VERBS})(?![A-Za-z0-9_-])|${anyFlag}|\\$)`, 'gi')
+      pattern = {
+        gap: new RegExp(gap),
+        start: new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe|:[\\w.-]+)?${gap}(?=\\S)`, 'gi'),
+        // A short name with a flag kubectl does not have is some other word.
+        flag: short ? /^(?:--(?:context|kubeconfig|namespace)\b|-n)/ : /^-/,
+      }
       runPatterns.set(binary, pattern)
     }
-    for (const match of text.matchAll(pattern)) {
-      const verb = match[1]?.toLowerCase()
+    for (const { 0: start, index } of text.matchAll(pattern.start)) {
+      const words = text.slice(index + start.length, index + start.length + 2000).split(pattern.gap)
+      const verb = launchedVerb(words)
+      if (verb === undefined && !words[0].startsWith('$') && !pattern.flag.test(words[0])) continue
       if (!READ.has(verb) || verb === 'config' || verb === 'auth' || /secret|--raw/i.test(text)) return true
     }
   }
@@ -467,7 +530,7 @@ const INERT = new Set([
   'yum', 'pacman', 'brew', 'pip', 'pgrep', 'pkill', 'ps', 'case', 'for', 'select', 'true', 'false', ':', 'complete',
 ])
 // awk only runs a command through system() or a pipe inside its program.
-const isInert = (base, argTexts) => (INERT.has(base) && !runsArguments(base, argTexts)) || findIsInert(base, argTexts) ||
+const isInert = (base, argTexts) => (base === 'find' ? findIsInert(argTexts) : INERT.has(base) && !runsArguments(base, argTexts)) ||
   (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
 // The arguments with which git and GNU sed start a shell command.
 function runsArguments(base, argTexts) {
@@ -479,11 +542,14 @@ function runsArguments(base, argTexts) {
     (argTexts.includes('bisect') && argTexts.includes('run')) ||
     (argTexts.includes('rebase') && argTexts.some((t) => /^(?:-x|--exec(?:=|$))/.test(t)))
 }
-// find is as harmless as what it runs.
-function findIsInert(base, argTexts) {
-  if (base !== 'find') return false
+// find is as harmless as what it runs. The commands of a nested find are later
+// in the same list, so each one is looked at once.
+function findIsInert(argTexts) {
   const runs = argTexts.flatMap((t, i) => (/^-(exec|execdir|ok|okdir)$/.test(t) ? [i + 1] : []))
-  return runs.every((i) => isInert(basename(argTexts[i] ?? ''), argTexts.slice(i + 1)))
+  return runs.length <= 20 && runs.every((i) => {
+    const base = basename(argTexts[i] ?? '')
+    return base === 'find' || isInert(base, argTexts.slice(i + 1))
+  })
 }
 // A shell that runs here, as this user, with this environment.
 const isLocalShell = (base) => SHELLS.has(base) && base !== 'busybox'
@@ -625,13 +691,9 @@ function parseAt(command, binaries, depth, inheritedMention) {
   // seen earlier is never trusted to make a context local: it may sit in a
   // subshell, in a branch not taken, or not be exported.
   let retargeted = false
-  // What may read a heredoc on this line: a local shell, inline code, or a
-  // command we do not know, which may run it on another host or as root.
-  let shellReads = false
-  let interpreterReads = false
-  let unknownReads = false
 
-  for (const { tokens: rawSeg, before, after } of segmentList) {
+  for (const segment of segmentList) {
+    const { tokens: rawSeg, before, after } = segment
     if (arrays !== null) {
       const array = readArrayAssignment(rawSeg)
       if (array !== null) {
@@ -715,7 +777,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     }
     if (head === undefined) {
       if (env.KUBECONFIG !== undefined) retargeted = true
-      if (consumedWrapper) unknownReads = true   // `sudo -i`
+      if (consumedWrapper) segment.reads = 'unknown'   // `sudo -i`
       continue
     }
     if (head.dynamic || head.splittable) {
@@ -728,9 +790,13 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (['export', 'declare', 'typeset', 'readonly', 'local', 'unset'].includes(headBase) &&
       argTexts.some((t) => /^KUBECONFIG(\+?=|$)/.test(t))) retargeted = true
     if (isRetarget(headBase, argTexts)) retargeted = true
-    if (isLocalShell(headBase) && !sudo && env.KUBECONFIG === undefined) shellReads = true
-    else if (INTERPRETER.test(headBase)) interpreterReads = true
-    else if (!binaries.has(headBase) && !isInert(headBase, argTexts)) unknownReads = true
+    segment.head = headBase
+    segment.args = argTexts
+    // What this command would do with a heredoc: run it here, run it as code, or,
+    // for a command we do not know, perhaps run it on another host or as root.
+    if (isLocalShell(headBase) && !sudo && env.KUBECONFIG === undefined) segment.reads = 'shell'
+    else if (INTERPRETER.test(headBase)) segment.reads = 'code'
+    else if (!binaries.has(headBase) && !isInert(headBase, argTexts)) segment.reads = 'unknown'
     if (SHELLS.has(headBase) && mentionsBinary && argTexts.some((t) => t.includes(PROCESS_SUBSTITUTION))) { ambiguous = true; continue }
     if (SHELLS.has(headBase) && (before === '|' || before === '|&') && mentionsBinary && !argTexts.some((t) => !t.startsWith('-'))) { ambiguous = true; continue }
     const shellCommand = (headBase === 'sh' || headBase === 'bash') &&
@@ -803,7 +869,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (subTok?.dynamic && verbTok.text === 'auth') { ambiguous = true; continue }
     if (positional.slice(1).some((t) => t.dynamic)) dynamicArgs = true
     const verb = verbTok.text
-    if (['exec', 'run', 'debug', 'attach'].includes(verb)) unknownReads = true
+    if (['exec', 'run', 'debug', 'attach'].includes(verb)) segment.reads = 'unknown'
     const sub = subTok?.text
 
     const replicasRaw = flag(rest, '--replicas').value
@@ -859,11 +925,13 @@ function parseAt(command, binaries, depth, inheritedMention) {
   }
   for (const inner of processSubstitutions) takeNested(parseAt(inner, binaries, depth + 1, mentionsBinary))
 
-  for (const { body } of heredocs) {
+  for (const { body, at } of heredocs) {
     if (!mentionsGuarded(body, binaries)) continue
-    if (interpreterReads && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
-    if (unknownReads && mayRunGuarded(body, binaries)) ambiguous = true
-    if (shellReads || unknownReads) takeNested(parseAt(body, binaries, depth + 1, mentionsBinary), unknownReads)
+    const readers = heredocReaders(at, segmentList, tokens)
+    const unknown = readers.has('unknown')
+    if (readers.has('code') && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
+    if (unknown && mayRunGuarded(body, binaries)) ambiguous = true
+    if (unknown || readers.has('shell')) takeNested(parseAt(body, binaries, depth + 1, mentionsBinary), unknown)
   }
 
   // A bare binary token as a segment head that yielded no invocation is
