@@ -237,3 +237,13 @@ test('calls without an agent session share one count', () => {
   for (let i = 0; i < 3; i++) guards[0](del())
   assert.match(guards[0](read()), /halted/)
 })
+
+test('a call sent to a remote host is never judged by the local kubeconfig', () => {
+  const { guards } = cordis()
+  const localConfig = join(dir, 'local-for-remote')
+  writeFileSync(localConfig, 'apiVersion: v1\nkind: Config\ncurrent-context: minikube\n')
+  const call = (command) => exec(`KUBECONFIG=${localConfig} ${command}`)
+  assert.equal(guards[0](call('kubectl delete pod x')), undefined)
+  assert.match(guards[0]({ ...call('kubectl delete pod x'), host: 'build-box' }), /irreversible/)
+  assert.match(guards[0]({ ...call('kubectl --context minikube delete pod x'), host: 'build-box' }), /irreversible/)
+})

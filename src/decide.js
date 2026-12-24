@@ -12,7 +12,7 @@ const RANK = { allow: 0, ask: 1, deny: 2 }
 /** Matcher normalizes known dry-run modes to true; everything else is false. */
 const isDryRun = (inv) => inv.dryRun === true
 
-export function decide(command, cfg, env = process.env) {
+export function decide(command, cfg, env = process.env, remote = false) {
   const binaries = new Set(cfg.binaries)
   const { invocations, ambiguous } = parseCommand(command, binaries)
 
@@ -21,14 +21,17 @@ export function decide(command, cfg, env = process.env) {
 
   if (ambiguous) {
     const hitsIrreversible = [...IRREVERSIBLE].some((v) =>
-      new RegExp(`(^|[^A-Za-z0-9_-])${v}([^A-Za-z0-9_-]|$)`).test(command))
+      new RegExp(`(^|[^A-Za-z0-9_-])${v}([^A-Za-z0-9_-]|$)`).test(command)) ||
+      // On the command line of a guarded binary, not of a `git fetch --prune` beside it.
+      command.replace(/\\\r?\n/g, ' ').replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/[\n;&|]/g, ' ')).split(/[\n;&|]/).some((part) => [...binaries].some((b) => part.includes(b)) &&
+        /--replicas[=\s]\s*["']?0(?!\d)|--prune(?![\w-]|=(?:false|0|f)\b)/i.test(part))
     take(hitsIrreversible
       ? { action: 'deny', reason: 'kubectl-guard: command could not be parsed with confidence and contains an irreversible verb; refusing rather than guessing. Run it yourself if you intend it.' }
       : { action: 'ask', reason: 'kubectl-guard: command could not be parsed with confidence and may mutate a cluster.' })
   }
 
   for (const inv of invocations) {
-    const { context } = resolveContext(inv, env)
+    const { context } = resolveContext(remote ? { ...inv, remote } : inv, env)
     const tier = isDryRun(inv) ? 'read' : tierOf(inv)
 
     if (tier === 'read') {
