@@ -301,9 +301,10 @@ function segmentsWithOperators(tokens) {
 const GROUPING = new Set(['(', ')', '{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'coproc'])
 // Commands that only print what they read.
 const PRINTS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail', 'wc', 'cut', 'tr', 'jq', 'diff', 'echo', 'printf', 'true', ':', 'gh', 'glab'])
-const COPIES = new Set(['cp', 'mv', 'ln', 'install', 'tee', 'sort', 'sed', 'awk', 'gawk', 'mawk', 'tar', 'rsync', 'scp'])
+const COPIES = new Set(['dd', 'uniq', 'cp', 'mv', 'ln', 'install', 'tee', 'sort', 'sed', 'awk', 'gawk', 'mawk', 'tar', 'rsync', 'scp'])
 const REDIRECT = /^(?:\d+|\{\w+\})?(&>>?|<>|<&?|>>|>\||>&?)(.*)$/s
 const DOCUMENT = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i
+const DOCUMENT_TOOL = /^(?:prettier|markdownlint(?:-cli2?)?|mdformat|remark|doctoc|vale|cspell|codespell|pandoc|code|open|xdg-open)$/
 const SHELL_WORD = /(?:^|[^\w.-])(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|busybox|pwsh|source|eval|xargs)(?![\w-])|(?:^|\s)\.\s/
 
 /**
@@ -311,7 +312,7 @@ const SHELL_WORD = /(?:^|[^\w.-])(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|busybox|p
  * nothing else on the line runs. There are too many ways to run a file to list
  * them, so anything else counts as text that the line may run.
  */
-function heredocIsText(at, segmentList, tokens, nestedReads) {
+function heredocIsText(at, segmentList, tokens, nested) {
   const own = segmentList.findIndex((s) => at <= s.end)
   // Inside a group or a loop, or after `exec > file`, the output can go anywhere.
   if (own === -1 || tokens.slice(0, at + 1).some((t) => GROUPING.has(t.text))) return false
@@ -319,11 +320,14 @@ function heredocIsText(at, segmentList, tokens, nestedReads) {
   let end = own
   while (/^\|&?$/.test(segmentList[end].after ?? '') && end + 1 < segmentList.length) end++
 
-  const written = new Set()
+  const files = new Set()
+  const directories = new Set()
   const document = (t) => {
     if (t === undefined || t.dynamic || t.splittable || /[*?[{~]/.test(t.text) || !DOCUMENT.test(t.text)) return false
     // A directory is another way to name the file.
-    for (const part of t.text.split('/')) if (!/^\.{0,2}$/.test(part)) written.add(part)
+    const path = t.text.split('/')
+    files.add(path.pop())
+    for (const part of path) if (!/^\.{0,2}$/.test(part)) directories.add(part)
     return true
   }
   for (const [i, { tokens: seg, head, args, before }] of segmentList.slice(own, end + 1).entries()) {
@@ -343,16 +347,19 @@ function heredocIsText(at, segmentList, tokens, nestedReads) {
       if (!/^\/dev\/(?:null|stdout|stderr|tty)$/.test(target?.text) && !document(target)) return false
     }
   }
-  if (written.size === 0) return true
-  if (written.size > 50 || nestedReads.size > 0 || tokens.some((t) => t.op && t.text === '&')) return false
+  if (files.size === 0) return true
+  if (files.size + directories.size > 50 || tokens.some((t) => t.op && t.text === '&')) return false
 
-  const file = new RegExp(`(?:^|[^\\w.-])(?:${[...written].map(escapeRe).join('|')})(?![\\w-])`)
-  const names = (t) => t.dynamic || t.splittable || /[*?[]/.test(t.text) || file.test(t.text)
-  return !segmentList.some(({ tokens: seg, head, before, after }, i) => (i < own || i > end) && seg.some(names) && (
-    /^\|&?$/.test(before ?? '') || /^\|&?$/.test(after ?? '') || COPIES.has(head) || SHELLS.has(head) || INTERPRETER.test(head) ||
+  const any = (set) => [...set].map(escapeRe).join('|')
+  const file = new RegExp(`(?:^|[^\\w.-])(?:(?:${any(files)})(?![\\w-])|(?:${any(directories) || '(?!)'})/*(?=$|[\\s"';)]))`)
+  const mayName = (text) => /[*?[]/.test(text) || file.test(text)
+  if (nested.some((inner) => inner.includes('$') || mayName(inner))) return false
+  const names = (t) => t.dynamic || t.splittable || mayName(t.text)
+  return !segmentList.some(({ tokens: seg, head, args, before, after }, i) => (i < own || i > end) && (head === 'find' || seg.some(names)) && (
+    /^\|&?$/.test(before ?? '') || /^\|&?$/.test(after ?? '') || COPIES.has(head) || (head === 'git' && args.includes('mv')) || SHELLS.has(head) || INTERPRETER.test(head) ||
     file.test(head ?? '') || seg.some((t) => REDIRECT.test(t.text) || SHELL_WORD.test(t.text)) ||
-    // An unknown command may run a directory or a pattern, such as `run-parts d`.
-    (!INERT.has(head) && !seg.some((t) => DOCUMENT.test(t.text)))))
+    // An unknown command may run what it is given: `parallel :::: commands.txt`.
+    (!INERT.has(head) && !seg.some((t) => DOCUMENT_TOOL.test(basename(t.text))))))
 }
 
 const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
@@ -546,10 +553,12 @@ const INERT = new Set([
   'date', 'pwd', 'sleep', 'whoami', 'id', 'hostname', 'uname', 'basename', 'dirname', 'df', 'du', 'free', 'uptime', 'seq',
   'set', 'shift', 'return', 'exit', 'wait', 'sync', 'sha256sum', 'md5sum', 'cmp', 'comm', 'nl', 'tac',
 ])
+// GNU sed runs the result of `s/a/b/e`.
+const SED_RUNS_RESULT = /(?:^|[\s;{}!$/,0-9IM])s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpimIM0-9]*e/s
 // The parts of the arguments that git and GNU sed run as a command.
 function argumentsRun(base, argTexts) {
   if (base === 'sed') {
-    return argTexts.filter((t) => /(?:^|[0-9$;{}/,!IM\s])e(?:\s|$)/.test(t) || /s([^\w\s]).*\1.*\1[gpimIM0-9]*e/s.test(t))
+    return argTexts.filter((t) => /(?:^|[0-9$;{}/,!IM\s])e(?:\s|$)/.test(t) || SED_RUNS_RESULT.test(t))
   }
   if (base !== 'git') return []
   // `-c alias.x=!cmd`, `-c core.pager=cmd` and the like; `-c user.name=x` is data.
@@ -819,7 +828,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     // What this command would do with a heredoc: run it here, run it as code, or,
     // for a command we do not know, perhaps run it on another host or as root.
     if (isLocalShell(headBase) && !sudo && env.KUBECONFIG === undefined) segment.reads = 'shell'
-    else if (INTERPRETER.test(headBase)) segment.reads = 'code'
+    else if (INTERPRETER.test(headBase)) segment.reads = startsProcess(argTexts.join(' '), BACKTICK_RUNS.test(headBase)) ? 'unknown' : 'code'
     else if (!binaries.has(headBase) && !isInert(headBase, argTexts)) segment.reads = 'unknown'
     if (SHELLS.has(headBase) && mentionsBinary && argTexts.some((t) => t.includes(PROCESS_SUBSTITUTION))) { ambiguous = true; continue }
     if (SHELLS.has(headBase) && (before === '|' || before === '|&') && mentionsBinary && !argTexts.some((t) => !t.startsWith('-'))) { ambiguous = true; continue }
@@ -958,9 +967,11 @@ function parseAt(command, binaries, depth, inheritedMention) {
 
   const readers = new Set(segmentList.map((s) => s.reads).filter((r) => r !== undefined))
   for (const { body, at } of heredocs) {
-    if (!mentionsGuarded(body, binaries) || heredocIsText(at, segmentList, tokens, nestedReads)) continue
+    if (!mentionsGuarded(body, binaries) || heredocIsText(at, segmentList, tokens, nestedReads.size > 0 ? [...substitutions, ...processSubstitutions] : [])) continue
     for (const r of nestedReads) readers.add(r)
-    const unknown = readers.has('unknown')
+    // Code in another heredoc may run the file that this one wrote.
+    const launched = readers.has('code') && heredocs.some((h) => h.body !== body && startsProcess(h.body, true))
+    const unknown = readers.has('unknown') || launched
     if (readers.has('code') && startsProcess(body, segmentList.some((s) => BACKTICK_RUNS.test(s.head))) && mayRunGuarded(body, binaries)) ambiguous = true
     if (unknown && mayRunGuarded(body, binaries)) ambiguous = true
     if (unknown || readers.has('shell')) takeNested(parseAt(body, binaries, depth + 1, mentionsBinary), unknown)

@@ -22,7 +22,9 @@ export function decide(command, cfg, env = process.env, remote = false) {
   if (ambiguous) {
     const hitsIrreversible = [...IRREVERSIBLE].some((v) =>
       new RegExp(`(^|[^A-Za-z0-9_-])${v}([^A-Za-z0-9_-]|$)`).test(command)) ||
-      /--replicas[=\s]\s*["']?0(?!\d)|--prune(?![\w-]|=(?:false|0|f)\b)/i.test(command)
+      // On the command line of a guarded binary, not of a `git fetch --prune` beside it.
+      command.replace(/\\\r?\n/g, ' ').split(/[\n;&|]/).some((part) => [...binaries].some((b) => part.includes(b)) &&
+        /--replicas[=\s]\s*["']?0(?!\d)|--prune(?![\w-]|=(?:false|0|f)\b)/i.test(part))
     take(hitsIrreversible
       ? { action: 'deny', reason: 'kubectl-guard: command could not be parsed with confidence and contains an irreversible verb; refusing rather than guessing. Run it yourself if you intend it.' }
       : { action: 'ask', reason: 'kubectl-guard: command could not be parsed with confidence and may mutate a cluster.' })

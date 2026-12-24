@@ -325,6 +325,8 @@ const syntaxCases = [
   ["kubectl scale deploy/web --replicas=0\ncat <<EOF\nnever closed", 'deny'],
   ["kubectl apply --prune -f d.yaml\ncat <<EOF\nnever closed", 'deny'],
   ["kubectl scale deploy/web --replicas=10\ncat <<EOF\nnever closed", 'ask'],
+  ["git fetch --prune; kubectl get pods -n $NS", 'ask'],
+  ["kubectl apply -f d.yaml \\\n  --prune $EXTRA", 'deny'],
   ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["cat <<'A' <<'B'\none's\nA\ntwo's\nB\nkubectl delete ns x", 'deny'],
   ["echo a#b; kubectl delete ns x", 'deny'],
@@ -396,12 +398,29 @@ const heredocCases = [
   [`cat > notes.md ${DOC}\nflock l bash notes.md`, 'deny'],
   [`cat > notes.md ${DOC}\nout=$(bash notes.md)`, 'deny'],
   [`cat > d/notes.md ${DOC}\nrun-parts d`, 'deny'],
+  [`cat > commands.txt ${DOC}\nparallel :::: commands.txt`, 'deny'],
+  [`cat > commands.txt ${DOC}\nat -f commands.txt now`, 'deny'],
+  [`cat > notes.md ${DOC}\nchmod +x notes.md; flock /tmp/l ./notes.md`, 'deny'],
+  [`cat > notes.txt ${DOC}\nmake -f notes.txt`, 'deny'],
+  [`cat > notes.md ${DOC}\nfind . -name notes.md -exec {} \\;`, 'deny'],
+  [`cat > notes.md ${DOC}\ndd if=notes.md of=r.sh; bash r.sh`, 'deny'],
+  // Inline code that runs the file.
+  [`cat > run.sh ${DOC}\npython3 -c 'import subprocess; subprocess.run(["bash","run.sh"])'`, 'deny'],
+  [`cat > run.sh ${DOC}\nperl -e 'system("bash run.sh")'`, 'deny'],
+  [`cat > run.sh ${DOC}\npython3 - <<'P'\nimport os\nos.system("bash run.sh")\nP`, 'deny'],
+  [`cat > run.sh ${DOC}\npython3 -c 'print(1)'`, 'allow'],
   [`cat > notes.md ${DOC}\nfor f in *; do bash $f; done`, 'deny'],
   [`cat > doc.md ${DOC}\ndiff <(sort a) <(sort b)`, 'allow'],
   [`cat > doc.md ${DOC}\nnpx prettier --write doc.md`, 'allow'],
   [`cat > doc.md ${DOC}\ngit add doc.md && npm test`, 'allow'],
   [`cat > doc.md ${DOC}\nfor f in *.md; do wc -l $f; done`, 'allow'],
   [`set -e\ncat ${DOC}\nnpm test`, 'allow'],
+  [`cat > /tmp/notes.md ${DOC}\nnpm test > /tmp/out.log`, 'allow'],
+  [`cat > doc.md ${DOC}\necho "built with $(npm --version)"`, 'allow'],
+  [`cat > doc.md ${DOC}\necho "$(bash *.md)"`, 'deny'],
+  [`cat > d/notes.md ${DOC}\nmytool d/`, 'deny'],
+  [`cat > notes.md ${DOC}\nfind . -type f -exec bash {} \\;`, 'deny'],
+  [`cat > notes.md ${DOC}\ngit mv notes.md r.sh; bash r.sh`, 'deny'],
   [`cat <<'A'; bash <<'B'\nkubectl delete ns x\nA\necho hello\nB`, 'allow'],
 ]
 for (const [command, expected] of heredocCases) {
@@ -437,7 +456,7 @@ for (const command of runsAnArgument) {
   })
 }
 test('settings that run something else leave a mention alone', () => {
-  for (const c of ["git -c core.pager=cat log -S 'kubectl delete'", "git -c core.editor=true commit -m 'explain kubectl delete'", 'git -c core.hooksPath=/dev/null commit -m "kubectl delete"', "sed 's/kubectl delete/kubectl get/' f"]) {
+  for (const c of ["git -c core.pager=cat log -S 'kubectl delete'", "git -c core.editor=true commit -m 'explain kubectl delete'", 'git -c core.hooksPath=/dev/null commit -m "kubectl delete"', "sed 's/kubectl delete/kubectl get/' f", "sed -i 's/kubectl delete/kubectl get/; s/foo/example/' doc.md"]) {
     _clearCache()
     assert.equal(decide(c, cfg, env).action, 'allow', c)
   }
@@ -454,6 +473,12 @@ test('a launched read with flags stays a read', () => {
     assert.equal(decide(c, cfg, env).action, 'allow', c)
 })
 
+test('a long sed script does not stall the guard', () => {
+  const started = performance.now()
+  decide(`sed '${'s/a/b/;'.repeat(3000)}' f; kubectl get pods`, cfg, env)
+  assert.ok(performance.now() - started < 1000, `${Math.round(performance.now() - started)} ms`)
+})
+
 test('many files and commands after a heredoc do not stall the guard', () => {
   const names = Array.from({ length: 5000 }, (_, i) => `f${i}.md`).join(' ')
   const started = performance.now()
@@ -462,7 +487,7 @@ test('many files and commands after a heredoc do not stall the guard', () => {
 })
 
 test('repeated syntax does not stall the guard', () => {
-  for (const unit of ['find . -exec ', 'find . -exec git -c ', 'ssh h kubectl --a ', 'k -n ', "cat <<'E' ; ", '( ', '{ ', '$( ', '"$( ', '<( ', 'sudo -u ', 'x=( ', 'env ', '-', '\\\n', '${ ', 'cat > a; mv a b; ', 'cp a b; ', 'cat <<E | tee a b; ']) {
+  for (const unit of ['find . -exec ', 'find . -exec git -c ', 'ssh h kubectl --a ', 'k -n ', "cat <<'E' ; ", '( ', '{ ', '$( ', '"$( ', '<( ', 'sudo -u ', 'x=( ', 'env ', '-', '\\\n', '${ ', 'cat > a; mv a b; ', 'cp a b; ', 'cat <<E | tee a b; ', "sed 's/a/b/;", 's/a/b/;']) {
     _clearCache()
     const started = performance.now()
     decide(unit.repeat(2000) + 'echo kubectl', cfg, env)
