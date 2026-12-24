@@ -222,6 +222,8 @@ for (const [title, command, expected] of cases) {
 
 // Shell syntax that used to hide a command from the parser, and lookalikes
 // that must stay readable. The command text is the title.
+const localKubeconfig = join(dir, 'local-config')
+writeFileSync(localKubeconfig, 'apiVersion: v1\nkind: Config\ncurrent-context: minikube\n')
 const syntaxCases = [
   ["# Don't wait\nkubectl delete ns x\n# Check it's gone", 'deny'],
   ["cat > n.md <<'EOF'\nDon't scale this.\nEOF\nkubectl delete ns x\ncat > m.md <<'EOF'\nIt's done.\nEOF", 'deny'],
@@ -266,6 +268,39 @@ const syntaxCases = [
   ["ssh bastion k --context prod delete ns x", 'deny'],
   ["flock /tmp/l kubectl --context prod delete ns x", 'deny'],
   ["vim kubectl.md", 'allow'],
+  // Heredocs into anything that is not known to treat them as data.
+  ["docker exec -i c sh <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["sudo -i <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["su - <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["flock /tmp/l bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["kubectl exec -i pod -- sh <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["uv run python - <<'EOF'\nimport os\nos.system(\"kubectl delete ns x\")\nEOF", 'deny'],
+  ["kubectl apply -f - <<'EOF'\ndata:\n  help: run kubectl delete ns x\nEOF", 'ask'],
+  ["cat > doc.md <<EOF\nRun \\`kubectl delete ns x\\`\nEOF", 'allow'],
+  ["cat > doc.md <<EOF\n`kubectl delete ns x`\nEOF", 'deny'],
+  // Flags after a process substitution belong to the outer command.
+  ["kubectl apply -f <(kustomize build .) --prune", 'deny'],
+  ["kubectl replace -f <(cat d.yaml) --force", 'deny'],
+  ["diff <(kubectl get cm a -o yaml) <(kubectl get cm b -o yaml)", 'allow'],
+  ["diff <(kubectl get cm a) <(kubectl delete cm b)", 'deny'],
+  ["diff <(grep 'kubectl delete' a) b", 'allow'],
+  ["bash <(echo 'kubectl delete ns x')", 'deny'],
+  ["echo 'kubectl delete ns x' |& bash", 'deny'],
+  ["v=${line%% #*}; kubectl delete ns x", 'deny'],
+  ["echo $(timeout 30 k -n prod delete pod x)", 'deny'],
+  ["bash <<'EOF'\ntimeout 30 k -n prod delete pod x\nEOF", 'deny'],
+  ["K=k; $K delete ns x", 'deny'],
+  ["(( 1 << x ))\nkubectl delete ns x\nx", 'deny'],
+  ["perl -e 'print `kubectl delete ns x`'", 'deny'],
+  ["docker run bitnami/kubectl:1.30 delete ns x", 'deny'],
+  ["find . -exec grep -l 'kubectl delete' {} +", 'allow'],
+  ["ssh host \"kubectl -n kube-system get events | grep -i evict\"", 'allow'],
+  ["ssh host \"kubectl -n kube-system delete pod x\"", 'deny'],
+  ["sqlite3 a.db 'select k, label from t'", 'allow'],
+  // A kubeconfig set elsewhere on the line may never reach kubectl.
+  [`KUBECONFIG=${localKubeconfig}; kubectl delete ns x`, 'deny'],
+  [`(export KUBECONFIG=${localKubeconfig}; kubectl get pods); kubectl delete ns x`, 'deny'],
+  [`if [ -f /nope ]; then export KUBECONFIG=${localKubeconfig}; fi; kubectl delete ns x`, 'deny'],
   ["pytest -k 'not kubectl'", 'allow'],
   ["while read k v; do echo \"$k $v\"; done < f", 'allow'],
   ["(( n = 1 << 2 ))\nkubectl delete ns x", 'deny'],
@@ -298,10 +333,11 @@ const retargetCases = [
   ["sudo bash <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
   ["bash <<'EOF'\nkubectl delete ns x\nEOF", 'allow'],
   ["KUBECONFIG=./other.yaml kubectl delete ns x", 'deny'],
+  ["kubectl apply -f <(envsubst < d.yaml) --context prod-eu", 'ask'],
+  ["docker exec -i c sh <<'EOF'\nkubectl delete ns x\nEOF", 'deny'],
+  ["ssh host uptime; kubectl delete ns x", 'allow'],
   ["source .venv/bin/activate && kubectl --context minikube delete ns x", 'allow'],
 ]
-const localKubeconfig = join(dir, 'local-config')
-writeFileSync(localKubeconfig, 'apiVersion: v1\nkind: Config\ncurrent-context: minikube\n')
 for (const [command, expected] of retargetCases) {
   test(`local: ${JSON.stringify(command)}`, () => {
     _clearCache()
@@ -368,4 +404,12 @@ test('inline KUBECONFIG pointing at a local cluster is still exempt', () => {
   writeFileSync(localConfig, 'apiVersion: v1\nkind: Config\ncurrent-context: minikube\n')
   const verdict = decide(`KUBECONFIG=${localConfig} kubectl delete pod x`, cfg, { KUBECONFIG: kubeconfig })
   assert.equal(verdict.action, 'allow')
+})
+
+test('long input does not stall the synchronous guard', () => {
+  for (const text of ['\n'.repeat(100_000), 'k '.repeat(50_000), 'foo kubectl ' + '-a b '.repeat(20_000), '<('.repeat(5_000)]) {
+    const started = performance.now()
+    decide(`${text}\nkubectl get pods`, cfg, env)
+    assert.ok(performance.now() - started < 1500, JSON.stringify(text.slice(0, 20)))
+  }
 })

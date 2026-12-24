@@ -6,7 +6,7 @@
 
 import { IRREVERSIBLE, REVERSIBLE, READ } from './verbs.js'
 
-const OPERATORS = new Set(['&&', '||', '|', ';', '\n', '&'])
+const OPERATORS = new Set(['&&', '||', '|&', '|', ';', '\n', '&'])
 const isExpansionStart = (ch) => ch !== undefined && (ch === '{' || /[A-Za-z0-9_@*#?$!(-]/.test(ch))
 const isAssignmentWord = (text) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(text)
 
@@ -55,12 +55,39 @@ function scanSubstitution(text, start) {
   return null
 }
 
+/**
+ * Find the `)` that closes the parenthesis at `open`. `sure` is false when the
+ * text between holds syntax with parentheses of its own that this does not
+ * track (`case` arms, comments, heredocs, backticks).
+ */
+function closingParen(text, open) {
+  let quote = null
+  let depth = 0
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\\' && quote !== "'") { i++; continue }
+    if (quote) { if (ch === quote) quote = null; continue }
+    if (ch === "'" || ch === '"') quote = ch
+    else if (ch === '(') depth++
+    else if (ch === ')' && --depth === 0) {
+      const inner = text.slice(open + 1, i)
+      return { end: i, inner, sure: !/(^|[\s;|&(])case\s|(^|\s)#|<<|`/.test(inner) }
+    }
+  }
+  return null
+}
+
+const PROCESS_SUBSTITUTION = '/dev/fd/63'
+
 /** Tokenize one command, honoring quotes so operators inside strings do not split it. */
 function tokenize(text) {
   const tokens = []
   const substitutions = []
   const unquotedSubstitutions = []
+  const processSubstitutions = []
   let opaque = false
+  // Inside `${...}`, where `#` is an operator and not a comment.
+  let braces = 0
   // Heredocs announced on this line; their bodies start at the next newline.
   const pending = []
   const heredocs = []
@@ -144,12 +171,31 @@ function tokenize(text) {
       continue
     }
     // A comment runs to the end of the line; an apostrophe in it is not a quote.
-    if (ch === '#' && current === '' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
+    if (ch === '#' && braces === 0 && current === '' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
       while (i + 1 < text.length && text[i + 1] !== '\n') i++
       continue
     }
     // Heredoc bodies are data, so they leave the token stream; parseAt() reads
     // them only when something on the line could run them.
+    // `(( 1 << x ))` is arithmetic: `<<` is a shift there, not a heredoc.
+    if (ch === '(' && current === '' && text[i + 1] === '(') {
+      const arithmetic = /^\(\([^()'"`$\n]*\)\)/.exec(text.slice(i, i + 200))
+      if (arithmetic) { i += arithmetic[0].length - 1; continue }
+    }
+    // `<(cmd)` is one argument of the outer command, whose flags go on after it.
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') {
+      const sub = closingParen(text, i + 1)
+      if (sub === null || !sub.sure) opaque = true
+      if (sub !== null) {
+        processSubstitutions.push(sub.inner)
+        current += PROCESS_SUBSTITUTION
+        redirTail = false
+        i = sub.end
+        continue
+      }
+    }
+    if (ch === '$' && text[i + 1] === '{') braces++
+    else if (ch === '}' && braces > 0) { braces--; current += ch; redirTail = false; continue }
     if (ch === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i - 1] !== '<') {
       const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|([^\s;&|<>()'"]+))/.exec(text.slice(i))
       if (m) {
@@ -215,7 +261,7 @@ function tokenize(text) {
     redirTail = ch === '>' || ch === '<'
   }
   push()
-  return { tokens, unterminated: quote !== null || unclosedHeredoc || pending.length > 0, opaque, substitutions, unquotedSubstitutions, heredocs }
+  return { tokens, unterminated: quote !== null || unclosedHeredoc || pending.length > 0 || braces > 0, opaque, substitutions, unquotedSubstitutions, processSubstitutions, heredocs }
 }
 
 /** Split a token stream into command segments on shell operators. */
@@ -362,8 +408,10 @@ const guardedPatterns = new Map()
 // read as an expression (`for k in`, `k = 1`), or be followed by a verb.
 const VERBS = [...IRREVERSIBLE, ...REVERSIBLE, ...READ].join('|')
 const shortNamePattern = (name) => new RegExp(
-  `(?:^|[\\n;&|({!'"\`/]|\\b(?:sudo|exec|env|then|do|else|xargs|command|time)\\s)\\s*${name}\\s+(?!(?:in|not|and|or|is|if|for|else)\\b|[=<>+*/,)%!:?&|;-]\\s|=)\\S` +
-  `|(?:^|[^A-Za-z0-9_.-])${name}\\s+(?:-\\S+\\s+)*(?:${VERBS})(?![A-Za-z0-9_-])`)
+  `(?:^|[\\n;&|({!'"\`/]|\\b(?:sudo|exec|env|then|do|else|xargs|command|time)[ \\t])[ \\t]*${name}[ \\t]+(?!(?:in|not|and|or|is|if|for|else)\\b|[=<>+*/,)%!:?&|;-]\\s|=)\\S` +
+  `|(?:^|[^A-Za-z0-9_.-])${name}[ \\t]+(?:-\\S+[ \\t]+(?:[^-\\s]\\S*[ \\t]+)?){0,8}(?:${VERBS})(?![A-Za-z0-9_-])` +
+  // `K=k; $K delete ...`
+  `|=['"]?${name}['"]?(?=[\\s;&|]|$)`)
 const mentionsGuarded = (text, binaries) => {
   for (const binary of binaries) {
     let pattern = guardedPatterns.get(binary)
@@ -387,8 +435,14 @@ const mayRunGuarded = (text, binaries) => {
   for (const binary of binaries) {
     let pattern = runPatterns.get(binary)
     if (pattern === undefined) {
-      const flags = binary.length <= 2 ? '--(?:context|kubeconfig|namespace)\\b|-n\\b' : '-'
-      pattern = new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe)?[\\s,'"\\\\]+(?:(${VERBS})(?![A-Za-z0-9_-])|${flags}|\\$)`, 'gi')
+      const short = binary.length <= 2
+      // Between words: spaces, or the quotes and commas of an argument list. A
+      // bare comma after a short name is a list of columns, not a command.
+      const gap = short ? `(?:\\s+["']?|["']\\s*,\\s*["'])` : `[\\s,'"\\\\]+`
+      const word = `[^\\s,'"\\\\-][^\\s,'"\\\\]*`
+      const flags = `(?:-[^\\s,'"\\\\]+${gap}(?:${word}${gap})?){0,8}`
+      const anyFlag = short ? '--(?:context|kubeconfig|namespace)\\b|-n\\b' : '-'
+      pattern = new RegExp(`(?:^|[^A-Za-z0-9_.-])${escapeRe(binary)}(?:\\.exe|:[\\w.-]+)?${gap}(?:${flags}(${VERBS})(?![A-Za-z0-9_-])|${anyFlag}|\\$)`, 'gi')
       runPatterns.set(binary, pattern)
     }
     for (const match of text.matchAll(pattern)) {
@@ -412,8 +466,16 @@ const INERT = new Set([
   'yum', 'pacman', 'brew', 'pip', 'pgrep', 'pkill', 'ps', 'case', 'for', 'select', 'true', 'false', ':', 'complete',
 ])
 // awk only runs a command through system() or a pipe inside its program.
-const isInert = (base, argTexts) => INERT.has(base) ||
+const isInert = (base, argTexts) => INERT.has(base) || findIsInert(base, argTexts) ||
   (/^[gmn]?awk$/.test(base) && !argTexts.some((t) => /system\s*\(|\|/.test(t)))
+// find is as harmless as what it runs.
+function findIsInert(base, argTexts) {
+  if (base !== 'find') return false
+  const runs = argTexts.flatMap((t, i) => (/^-(exec|execdir|ok|okdir)$/.test(t) ? [i + 1] : []))
+  return runs.every((i) => isInert(basename(argTexts[i] ?? ''), argTexts.slice(i + 1)))
+}
+// A shell that runs here, as this user, with this environment.
+const isLocalShell = (base) => SHELLS.has(base) && base !== 'busybox'
 const isRetarget = (base, args) => ['kubectx', 'kubie', 'kubeswitch', 'source', '.'].includes(base) ||
   (base === 'aws' && args.includes('update-kubeconfig')) || (['gcloud', 'az'].includes(base) && args.includes('get-credentials')) ||
   (base === 'doctl' && args.includes('kubeconfig')) || (base === 'tsh' && args.includes('kube'))
@@ -534,8 +596,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
   const text = String(command ?? '')
   const mentionsBinary = inheritedMention || mentionsGuarded(text, binaries)
 
-  const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions, heredocs } = tokenize(text)
-  if (mentionsBinary && heredocs.some((h) => h.live && /`|\$\(/.test(h.body) && mentionsGuarded(h.body, binaries))) return failClosed()
+  const { tokens, unterminated, opaque, substitutions, unquotedSubstitutions, processSubstitutions, heredocs } = tokenize(text)
+  if (mentionsBinary && heredocs.some((h) => h.live && /`|\$\(/.test(h.body.replace(/\\./g, '')) && mentionsGuarded(h.body, binaries))) return failClosed()
   // Unterminated syntax, opaque constructs (complex substitutions, active
   // backticks) and unquoted substitutions outside assignment position fail
   // closed.
@@ -548,11 +610,15 @@ function parseAt(command, binaries, depth, inheritedMention) {
   let unresolvedMention = false
   const segmentList = segmentsWithOperators(tokens)
   let arrays = arraysAllowed(tokens, segmentList) ? new Map() : null
-  // Kubeconfig state carried between commands on the same line.
-  const shellEnv = {}
+  // Set once the line may have pointed kubectl somewhere else. An assignment
+  // seen earlier is never trusted to make a context local: it may sit in a
+  // subshell, in a branch not taken, or not be exported.
   let retargeted = false
-  let executor = false
-  let interpreter = false
+  // What may read a heredoc on this line: a local shell, inline code, or a
+  // command we do not know, which may run it on another host or as root.
+  let shellReads = false
+  let interpreterReads = false
+  let unknownReads = false
 
   for (const { tokens: rawSeg, before, after } of segmentList) {
     if (arrays !== null) {
@@ -636,7 +702,11 @@ function parseAt(command, binaries, depth, inheritedMention) {
       ambiguous = true
       continue
     }
-    if (head === undefined) { if (!consumedWrapper) Object.assign(shellEnv, env); continue }
+    if (head === undefined) {
+      if (env.KUBECONFIG !== undefined) retargeted = true
+      if (consumedWrapper) unknownReads = true   // `sudo -i`
+      continue
+    }
     if (head.dynamic || head.splittable) {
       if (mentionsBinary) ambiguous = true
       continue
@@ -644,15 +714,14 @@ function parseAt(command, binaries, depth, inheritedMention) {
     const headBase = basename(head.text)
     const argsAfterHead = seg.slice(i + 1)
     const argTexts = argsAfterHead.map(tokenText)
-    if (['export', 'declare', 'typeset', 'readonly'].includes(headBase)) {
-      for (const t of argsAfterHead) if (isEnvAssignment(t)) shellEnv[t.text.slice(0, t.text.indexOf('='))] = t.text.slice(t.text.indexOf('=') + 1)
-    }
-    if ((headBase === 'unset' && argTexts.includes('KUBECONFIG')) || isRetarget(headBase, argTexts)) retargeted = true
-    if (INTERPRETER.test(headBase)) interpreter = true
-    // A shell on another host, or root's, has its own kubeconfig.
-    if (headBase === 'ssh' || (sudo && SHELLS.has(headBase))) retargeted = true
-    if (SHELLS.has(headBase) || ['ssh', 'eval', 'xargs', 'parallel'].includes(headBase) || head.text.includes('/')) executor = true
-    if (SHELLS.has(headBase) && before === '|' && mentionsBinary && !argTexts.some((t) => !t.startsWith('-'))) { ambiguous = true; continue }
+    if (['export', 'declare', 'typeset', 'readonly', 'local', 'unset'].includes(headBase) &&
+      argTexts.some((t) => /^KUBECONFIG(\+?=|$)/.test(t))) retargeted = true
+    if (isRetarget(headBase, argTexts)) retargeted = true
+    if (isLocalShell(headBase) && !sudo) shellReads = true
+    else if (INTERPRETER.test(headBase)) interpreterReads = true
+    else if (!binaries.has(headBase) && !isInert(headBase, argTexts)) unknownReads = true
+    if (SHELLS.has(headBase) && mentionsBinary && argTexts.some((t) => t.includes(PROCESS_SUBSTITUTION))) { ambiguous = true; continue }
+    if (SHELLS.has(headBase) && (before === '|' || before === '|&') && mentionsBinary && !argTexts.some((t) => !t.startsWith('-'))) { ambiguous = true; continue }
     const shellCommand = (headBase === 'sh' || headBase === 'bash') &&
       argsAfterHead.some((t) => !t.dynamic && /^-[A-Za-z]*c[A-Za-z]*$/.test(t.text))
     if (headBase === 'eval' || headBase === 'xargs' || shellCommand) {
@@ -666,7 +735,8 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (!binaries.has(headBase)) {
       if (isInert(headBase, argTexts)) continue
       const argText = argTexts.join(' ')
-      const dataOnly = INTERPRETER.test(headBase) && !STARTS_PROCESS.test(argText)
+      const dataOnly = INTERPRETER.test(headBase) && !STARTS_PROCESS.test(argText) &&
+        !(/^(?:perl|ruby|php)$/.test(headBase) && argText.includes('`'))
       if ((!dataOnly && mayRunGuarded(argText, binaries)) || /^(kubectl|kubecolor)(\.exe)?$/i.test(headBase.split('\\').pop())) { ambiguous = true; continue }
       // A wrapper flag we do not know may have consumed the real command as
       // its value. If a guarded binary or another dynamic word sits later in
@@ -722,6 +792,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
     if (subTok?.dynamic && verbTok.text === 'auth') { ambiguous = true; continue }
     if (positional.slice(1).some((t) => t.dynamic)) dynamicArgs = true
     const verb = verbTok.text
+    if (['exec', 'run', 'debug', 'attach'].includes(verb)) unknownReads = true
     const sub = subTok?.text
 
     const replicasRaw = flag(rest, '--replicas').value
@@ -743,7 +814,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
       // NaN for dynamic or non-numeric values; tierOf only denies an explicit 0.
       replicas: replicasRaw === undefined ? undefined : Number(replicasRaw),
       dryRun: dryRunValue(rest),
-      prune: rest.some((t) => /^--prune(=(?!false|0|f$))?/i.test(t.text) && !/^--prune-/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
+      prune: rest.some((t) => /^--prune(=|$)/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
       force: rest.some((t) => /^--force(=|$)/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
       flatten: rest.some((t) => /^--flatten(=|$)/.test(t.text) && !/=(false|0|f)$/i.test(t.text)),
       output: outputFormat(rest),
@@ -753,7 +824,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
       rawDynamic: hasRaw && rawInfo.dynamic,
       // Inline `KUBECONFIG=... kubectl ...` overrides the ambient environment,
       // exactly as the shell would apply it.
-      env: { ...shellEnv, ...env },
+      env,
     })
   }
 
@@ -762,20 +833,25 @@ function parseAt(command, binaries, depth, inheritedMention) {
   // verdict. An unquoted substitution in assignment position joins this list
   // because assignment values are not word-split; other unquoted or nested
   // substitutions stayed opaque above.
+  const takeNested = (nested, elsewhere = false) => {
+    invocations.push(...nested.invocations.map((inv) => (
+      { ...inv, contextUnknown: inv.contextUnknown || retargeted || elsewhere })))
+    if (nested.ambiguous) ambiguous = true
+  }
   for (const inner of substitutions) {
     const nested = parseAt(inner, binaries, depth + 1, mentionsBinary)
-    invocations.push(...nested.invocations)
+    takeNested(nested)
     // A nested parse with no invocation defers to its own unresolvedMention
     // signal; query-only segments (`command -v`) leave it false.
-    if (nested.ambiguous || (nested.invocations.length === 0 && nested.unresolvedMention)) ambiguous = true
+    if (nested.invocations.length === 0 && nested.unresolvedMention) ambiguous = true
   }
+  for (const inner of processSubstitutions) takeNested(parseAt(inner, binaries, depth + 1, mentionsBinary))
 
   for (const { body } of heredocs) {
-    if (interpreter && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
-    if (!executor || !mentionsGuarded(body, binaries)) continue
-    const nested = parseAt(body, binaries, depth + 1, mentionsBinary)
-    invocations.push(...nested.invocations.map((inv) => ({ ...inv, contextUnknown: inv.contextUnknown || retargeted, env: { ...shellEnv, ...inv.env } })))
-    if (nested.ambiguous) ambiguous = true
+    if (!mentionsGuarded(body, binaries)) continue
+    if (interpreterReads && STARTS_PROCESS.test(body) && mayRunGuarded(body, binaries)) ambiguous = true
+    if (unknownReads && mayRunGuarded(body, binaries)) ambiguous = true
+    if (shellReads || unknownReads) takeNested(parseAt(body, binaries, depth + 1, mentionsBinary), unknownReads)
   }
 
   // A bare binary token as a segment head that yielded no invocation is
