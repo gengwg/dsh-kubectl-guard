@@ -116,6 +116,20 @@ const cases = [
   ['array append not trusted', 'C=(get); C+=(delete); kubectl "${C[@]}" pod x', 'deny'],
   ['unknown array reference in guarded segment asks', 'kubectl get pods "${C[@]}"', 'ask'],
   ['control-flow array cannot hide context flag', 'if true; then C=(--context admin@prod); fi; kubectl --context minikube delete pod x "${C[@]}"', 'deny'],
+  // A scalar assigned or looped over as a literal safe word can be expanded
+  // unquoted without letting it split into extra argv words. The value stays
+  // dynamic, so it still counts as a non-local context.
+  ['scalar context read allows', 'C=ctx-alpha-prod; kubectl --context=$C get ns', 'allow'],
+  ['scalar context delete still denies', 'C=ctx-alpha-prod; kubectl --context=$C delete pod x', 'deny'],
+  ['scalar context apply still asks', 'C=ctx-alpha-prod; kubectl --context=$C apply -f d.yaml', 'ask'],
+  ['loop over literal contexts reads', 'for C in ctx-alpha-prod ctx-beta-prod; do kubectl --context=$C get ns; done', 'allow'],
+  ['loop over literal contexts deletes', 'for C in ctx-alpha-prod ctx-beta-prod; do kubectl --context=$C delete pod x; done', 'deny'],
+  ['unsafe scalar assignment stays opaque', 'C="foo bar"; kubectl --context=$C get ns', 'ask'],
+  ['scalar reassignment with unsafe value stays opaque', 'C=safe; C="foo bar"; kubectl --context=$C get ns', 'ask'],
+  ['scalar after unset stays opaque', 'C=safe; unset C; kubectl --context=$C get ns', 'ask'],
+  ['scalar assigned in pipeline not trusted', 'C=safe | cat; kubectl --context=$C get ns', 'ask'],
+  ['scalar as bare positional stays opaque', 'C=--output=yaml; kubectl get secret db $C', 'ask'],
+  ['loop var as bare positional stays opaque', 'for C in --output=yaml; do kubectl get secret db $C; done', 'ask'],
   ['substitution in verb stays ambiguous', 'kubectl $(echo delete) pod x',      'deny'],
   ['unquoted substitution stays opaque', 'echo $(kubectl get pods)',            'ask'],
   ['unquoted expansion inside substitution stays opaque', 'echo "$(kubectl get pods -n $NS)"', 'ask'],
