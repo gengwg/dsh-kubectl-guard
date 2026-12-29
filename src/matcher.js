@@ -364,6 +364,12 @@ function heredocIsText(at, segmentList, tokens, nested) {
 
 const ARRAY_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=\(/
 const ARRAY_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}$/
+// A scalar that is assigned or looped over with a literal word, or referenced
+// by a simple expansion, is safe to treat as one argv word. The value itself
+// stays dynamic so its context cannot become local by accident.
+const SCALAR_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s
+const PARAMETER_REFERENCE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g
+const SAFE_SINGLE_VALUE = /^[A-Za-z0-9._:@/=+-]+$/
 // A tracked array assignment must stand alone as a statement (start or end,
 // `;`, newline); other separators could run or skip it in another context.
 const ARRAY_SAFE_SEPARATOR = (op) => op === null || op === ';' || op === '\n'
@@ -421,6 +427,44 @@ function expandArrayReferences(seg, arrays) {
     else out.push(...elements)
   }
   return out
+}
+
+/** A literal `for VAR in a b` head whose list is all safe single words. */
+function readSafeForHead(seg, after) {
+  if (seg.length < 4 || seg[0].text !== 'for' || seg[2].text !== 'in') return null
+  if (seg[1].dynamic || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(seg[1].text)) return null
+  if (after !== ';' && after !== '\n') return null
+  for (const tok of seg.slice(3)) {
+    if (tok.dynamic || tok.splittable || tok.unquotedParen || !SAFE_SINGLE_VALUE.test(tok.text)) return null
+  }
+  return seg[1].text
+}
+
+/**
+ * Stop treating `$NAME` as word-splittable when NAME is known to hold a safe
+ * single word. Keep the token dynamic: the value is not statically trusted as
+ * a local context, only as one argv word.
+ */
+function relaxSafeExpansions(seg, safeVars) {
+  if (safeVars.size === 0) return seg
+  return seg.map((tok) => {
+    if (!tok.dynamic || !tok.splittable) return tok
+    if (tok.text.includes('$(') || tok.text.includes('`')) return tok
+    // Only an expansion attached to a literal flag (`--context=$C`, `-n$NS`)
+    // is safe to relax. A standalone expansion can become a flag name or the
+    // verb itself once the shell expands it.
+    const first = tok.text.indexOf('$')
+    if (first <= 0 || !tok.text.startsWith('-')) return tok
+    let saw = false
+    let safe = true
+    const rest = tok.text.replace(PARAMETER_REFERENCE, (match, braced, plain) => {
+      saw = true
+      if (!safeVars.has(braced ?? plain)) safe = false
+      return ''
+    })
+    if (!saw || !safe || rest.includes('$')) return tok
+    return { ...tok, splittable: false }
+  })
 }
 
 function arraysAllowed(tokens, segmentList) {
@@ -720,6 +764,7 @@ function parseAt(command, binaries, depth, inheritedMention) {
   let unresolvedMention = false
   const segmentList = segmentsWithOperators(tokens)
   let arrays = arraysAllowed(tokens, segmentList) ? new Map() : null
+  const safeVars = new Set()
   // Set once the line may have pointed kubectl somewhere else. An assignment
   // seen earlier is never trusted to make a context local: it may sit in a
   // subshell, in a branch not taken, or not be exported.
@@ -727,6 +772,13 @@ function parseAt(command, binaries, depth, inheritedMention) {
 
   for (const segment of segmentList) {
     const { tokens: rawSeg, before, after } = segment
+    // Shell control flow and variable mutation can invalidate a single-word
+    // assumption; drop it for every later segment when one is present.
+    if (rawSeg.some((t) => t.unquotedParen ||
+      ((ARRAY_DISALLOWED_WORDS.has(t.text) || GROUPING.has(t.text)) &&
+        !['for', 'do', 'done'].includes(t.text)))) {
+      safeVars.clear()
+    }
     if (arrays !== null) {
       const array = readArrayAssignment(rawSeg)
       if (array !== null) {
@@ -747,7 +799,20 @@ function parseAt(command, binaries, depth, inheritedMention) {
         arrays = null
       }
     }
-    const seg = arrays === null ? rawSeg : expandArrayReferences(rawSeg, arrays)
+    const scalarToken = rawSeg.length === 1 ? rawSeg[0] : null
+    const scalarMatch = scalarToken !== null ? SCALAR_ASSIGNMENT.exec(scalarToken.text) : null
+    if (scalarMatch !== null) {
+      if (!scalarToken.dynamic && !scalarToken.splittable && !scalarToken.unquotedParen &&
+        ARRAY_SAFE_SEPARATOR(before) && ARRAY_SAFE_SEPARATOR(after) &&
+        SAFE_SINGLE_VALUE.test(scalarMatch[2])) safeVars.add(scalarMatch[1])
+      else safeVars.delete(scalarMatch[1])
+    }
+    if (rawSeg[0]?.text === 'for') {
+      const name = readSafeForHead(rawSeg, after)
+      if (name !== null) safeVars.add(name)
+    }
+    const expandedSeg = arrays === null ? rawSeg : expandArrayReferences(rawSeg, arrays)
+    const seg = relaxSafeExpansions(expandedSeg, safeVars)
     let i = 0
     const env = {}
     let sudo = false
