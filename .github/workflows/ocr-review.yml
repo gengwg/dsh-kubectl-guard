@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   review:
-    uses: gengwg/ci-workflows/.github/workflows/ocr-review.yml@main
+    uses: gengwg/ci-workflows/.github/workflows/ocr-review.yml@b081ffbe9aafab758a9e2fe2ed5b2b7737d5857d # main, 2026-12-27
     with:
       llm_url: ${{ vars.OCR_LLM_URL }}
       llm_model: ${{ vars.OCR_LLM_MODEL }}
